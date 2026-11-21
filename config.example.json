@@ -1,0 +1,95 @@
+{
+  "home_dir": "",
+  "data_dir": "data",
+  "opencode_path": "",
+  "prompt_file_roots": [],
+  "worker_notes_file": "worker_notes.md",
+  "local_worker_rules_file": "local_worker_rules.md",
+  "default_local_model": "qwen3.5:9b",
+  "default_local_workspace_model": "qwen3.5:9b",
+  "ollama_context_length": 32768,
+  "ollama_start_wait_seconds": 60,
+  "ollama_takeover": "never",
+  "claude_config_dir": "",
+  "claude_allow_orchestrator_account": false,
+  "claude_tools": {
+    "read": "Read,Grep,Glob,Bash",
+    "write": "Read,Grep,Glob,Bash,Edit,Write"
+  },
+  "claude_setting_sources": "user",
+  "claude_max_budget_usd": 0,
+  "codex_default_model": "",
+  "codex_default_effort": "medium",
+  "codex_worker_mcp": "none",
+  "codex_extra_config": [
+    "features.network_proxy=false"
+  ],
+  "codex_team_model": "gpt-6.2-astra",
+  "codex_team_worker_model": "gpt-6.2-sol",
+  "antigravity_models": [],
+  "antigravity_team_model": "gemini-4-argon-high",
+  "antigravity_team_worker_model": "gemini-4-hydrogen-high",
+  "antigravity_tiers": {
+    "top": "gemini-4-argon-high",
+    "strong": "",
+    "standard": "gemini-4-hydrogen-high"
+  },
+  "antigravity_groups": {
+    "argon": "argon",
+    "hydrogen": "gemini",
+    "neon": "gemini",
+    "flash": "gemini",
+    "claude": "third_party",
+    "gpt": "third_party"
+  },
+  "allowed_modes": {
+    "codex": [
+      "read-only",
+      "workspace-write"
+    ],
+    "claude": [
+      "read",
+      "edit",
+      "auto",
+      "manual",
+      "dontAsk"
+    ],
+    "antigravity": [
+      "plan",
+      "accept-edits"
+    ],
+    "local": [
+      "fast",
+      "workspace",
+      "workspace-write"
+    ]
+  },
+  "max_parallel": {
+    "claude": 1,
+    "codex": 2,
+    "antigravity": 2
+  },
+  "cooldown_minutes": {
+    "quota": 30,
+    "auth": 10
+  },
+  "max_output_chars": 16000,
+  "strip_env_prefixes": [
+    "CLAUDE",
+    "ANTHROPIC",
+    "USE_LOCAL_OAUTH",
+    "USE_STAGING_OAUTH"
+  ],
+  "budget": {
+    "blocked_left": 0.02,
+    "spend_weekly_hours": 24,
+    "spend_weekly_left": 0.2,
+    "save_5h_left": 0.15,
+    "save_5h_min_minutes": 30,
+    "spend_pace": 1.5,
+    "spend_min_left": 0.15,
+    "save_pace": 0.7,
+    "save_min_time_fraction": 0.15,
+    "pace_floor": 0.02
+  }
+}

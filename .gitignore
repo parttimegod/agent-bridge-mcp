@@ -1,0 +1,10 @@
+config.json
+data/
+*.db
+logs/
+.venv/
+__pycache__/
+*.egg-info/
+worker_notes.md
+*.tmp
+.serena/

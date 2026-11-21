@@ -1,0 +1,155 @@
+{
+  "source": "delegations.jsonl, aggregated; no prompts, paths or ids",
+  "log_started_utc": "2026-11-18T20:09:55+00:00",
+  "snapshot_utc": "2026-11-21T15:21:00+00:00",
+  "backends": {
+    "antigravity": {
+      "runs": 80,
+      "finished": 63,
+      "finished_rate": 0.7875,
+      "refused_before_start": 1,
+      "errors": {
+        "EMPTY_OUTPUT": 9,
+        "WORKER_ERROR": 4,
+        "QUOTA_EXHAUSTED": 4,
+        "PROMPT_FILE_INVALID": 1
+      },
+      "error_median_seconds": {
+        "EMPTY_OUTPUT": 18.0,
+        "WORKER_ERROR": 56.7,
+        "QUOTA_EXHAUSTED": 666.9
+      },
+      "median_seconds": 222.4,
+      "read_only_runs": 50,
+      "write_capable_runs": 30,
+      "finished_with_empty_text": 3,
+      "background_jobs": 77,
+      "verdicts": {
+        "accepted": 1,
+        "rejected": 2,
+        "fixed": 3
+      },
+      "verdicts_on_finished_runs": {
+        "accepted": 1,
+        "rejected": 2,
+        "fixed": 3
+      },
+      "modes": {
+        "plan": 50,
+        "accept-edits": 30
+      }
+    },
+    "claude": {
+      "runs": 61,
+      "finished": 58,
+      "finished_rate": 0.9508,
+      "refused_before_start": 2,
+      "errors": {
+        "TIMEOUT": 2,
+        "QUOTA_EXHAUSTED": 1,
+        "COOLDOWN": 1,
+        "PROMPT_FILE_INVALID": 1
+      },
+      "error_median_seconds": {
+        "TIMEOUT": 5100.6,
+        "QUOTA_EXHAUSTED": 28.1
+      },
+      "median_seconds": 283.0,
+      "read_only_runs": 15,
+      "write_capable_runs": 46,
+      "finished_with_empty_text": 0,
+      "background_jobs": 51,
+      "verdicts": {
+        "rejected": 3,
+        "fixed": 2,
+        "accepted": 2
+      },
+      "verdicts_on_finished_runs": {
+        "rejected": 3,
+        "fixed": 2,
+        "accepted": 2
+      },
+      "modes": {
+        "read": 15,
+        "auto": 43,
+        "edit": 3
+      },
+      "reported_cost_usd": 74.41
+    },
+    "codex": {
+      "runs": 28,
+      "finished": 28,
+      "finished_rate": 1.0,
+      "refused_before_start": 0,
+      "errors": {},
+      "error_median_seconds": {},
+      "median_seconds": 131.2,
+      "read_only_runs": 25,
+      "write_capable_runs": 3,
+      "finished_with_empty_text": 0,
+      "background_jobs": 27,
+      "verdicts": {
+        "fixed": 1,
+        "rejected": 1,
+        "accepted": 1
+      },
+      "verdicts_on_finished_runs": {
+        "fixed": 1,
+        "rejected": 1,
+        "accepted": 1
+      },
+      "modes": {
+        "read-only": 25,
+        "workspace-write": 3
+      }
+    },
+    "local": {
+      "runs": 3,
+      "finished": 3,
+      "finished_rate": 1.0,
+      "refused_before_start": 0,
+      "errors": {},
+      "error_median_seconds": {},
+      "median_seconds": 9.8,
+      "read_only_runs": 3,
+      "write_capable_runs": 0,
+      "finished_with_empty_text": 0,
+      "background_jobs": 2,
+      "verdicts": {},
+      "verdicts_on_finished_runs": {},
+      "modes": {
+        "fast": 3
+      }
+    }
+  },
+  "totals": {
+    "runs": 172,
+    "finished": 152,
+    "finished_rate": 0.8837,
+    "failed": 20,
+    "refused_before_start": 3,
+    "read_only_runs": 93,
+    "write_capable_runs": 79,
+    "background_jobs": 157,
+    "finished_with_empty_text": 3,
+    "active_local_days": 3,
+    "runs_per_local_day": {
+      "2026-11-19": 51,
+      "2026-11-20": 84,
+      "2026-11-21": 37
+    },
+    "first_run_utc": "2026-11-18T21:26:27+00:00",
+    "last_run_utc": "2026-11-21T14:56:54+00:00",
+    "total_worker_hours": 20.5,
+    "verdicts": {
+      "accepted": 4,
+      "rejected": 6,
+      "fixed": 6
+    },
+    "verdicts_on_finished_runs": {
+      "accepted": 4,
+      "rejected": 6,
+      "fixed": 6
+    }
+  }
+}
