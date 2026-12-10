@@ -2182,10 +2182,14 @@ class Fix021Tests(unittest.TestCase):
                 pids = []
                 try:
                     deadline = time.monotonic()+5
-                    while not pidfile.exists():
+                    while True:
                         self.assertLess(time.monotonic(), deadline)
-                        await asyncio.sleep(0.02)
-                    pids = json.loads(pidfile.read_text())
+                        try:
+                            pids = json.loads(pidfile.read_text())
+                            break
+                        except (OSError, ValueError):
+                            # The file is missing, or the child has created it but not written it yet.
+                            await asyncio.sleep(0.02)
                     if cancel:
                         task.cancel()
                         with self.assertRaises(asyncio.CancelledError):
