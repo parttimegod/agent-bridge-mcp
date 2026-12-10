@@ -1,3 +1,5 @@
+> This report describes version 0.4.0 of agent-bridge-mcp. The test names and the local Ollama backend it mentions belong to 0.4.0 and are not in 0.5.0. For 0.5.0, see the README.
+
 # Field report: the first three days
 
 **172 delegated runs on 19, 20 and 21 November 2026 (local time, UTC+3).** The counts come from the bridge's delegation log. The log itself is not published, because it records folder paths. Its aggregated counts are in [field-report-2026-11.stats.json](field-report-2026-11.stats.json). Where a sentence below explains a cause, it is my own observation from field notes, and I say so.
