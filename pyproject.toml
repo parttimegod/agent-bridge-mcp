@@ -4,15 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bridge-mcp"
-version = "0.4.0"
-description = "MCP server that routes work from one coding agent to Claude Code, Codex CLI, Antigravity and local Ollama/OpenCode workers."
+version = "0.5.0"
+description = "Adaptive cross-agent orchestration MCP server: routes work between Codex, Antigravity (agy), a Claude Pro worker and the orchestrator's own sub-agents by capability, quota and cost."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.0.0"]
+dependencies = ["mcp>=1.0.0", "tzdata; platform_system == 'Windows'"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+pdf = ["pypdf"]
 
 [project.scripts]
 agent-bridge-mcp = "server:main"
 
 [tool.setuptools]
-py-modules = ["server", "budget"]
+py-modules = ["server", "budget", "jobstore", "peek", "bridge_wait", "capabilities", "routing", "costs",
+              "briefs", "plans", "worktrees", "checks", "dispatch", "jury", "transfer", "secrets_guard", "web_fetch_mcp"]

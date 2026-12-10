@@ -237,9 +237,18 @@ def parse_claude_usage(text, now) -> list:
         return []
 
 
+def own_usage_windows(data):
+    """The windows list from a bare list, or from get_usage output (plan.windows / windows); else None."""
+    if isinstance(data, dict):
+        plan = data.get("plan")
+        data = plan.get("windows") if isinstance(plan, dict) and "windows" in plan else data.get("windows")
+    return data if isinstance(data, list) else None
+
+
 def parse_own_usage(text) -> list:
     try:
         data = json.loads(text) if isinstance(text, str) else text
+        data = own_usage_windows(data)
         out = []
         for item in data:
             label = str(item.get("label", ""))
@@ -319,6 +328,11 @@ def _best(levels):
     return min(levels, key=lambda lv: LEVEL_RANK[lv]) if levels else "unknown"
 
 
+def model_group(model, groups=None):
+    """The quota group a model draws on (None when it has none); groups maps a name part to a group."""
+    return _model_group(model, groups or DEFAULT_GROUPS)
+
+
 def _model_group(model, groups):
     low = str(model or "").lower()
     if not low:
@@ -329,7 +343,9 @@ def _model_group(model, groups):
     return None
 
 
-def pick_antigravity(group_levels, config) -> dict:
+def pick_antigravity(group_levels, config, available=None) -> dict:
+    """available: the model ids the installed CLI accepts (None when unknown).
+    A tier whose model the CLI does not offer is skipped, so the pick never names a rejected model."""
     tiers = {**DEFAULT_TIERS, **((config or {}).get("antigravity_tiers") or {})}
     groups = (config or {}).get("antigravity_groups") or DEFAULT_GROUPS
 
@@ -342,6 +358,12 @@ def pick_antigravity(group_levels, config) -> dict:
         return lv is None or lv in USABLE
 
     top, strong, std = tiers["top"], tiers["strong"], tiers["standard"]
+    offered = [str(m) for m in available or () if m]
+    if offered:  # an empty list says as little as None
+        top, strong, std = (m if m in offered else "" for m in (top, strong, std))
+        spare = next((m for m in offered if m.startswith("gemini")), offered[0])
+        std = std or strong or top or spare
+        top = top or strong or std
     if usable(top):
         head = top
     elif strong and usable(strong):
@@ -405,7 +427,7 @@ def _unknown(why):
     return {"level": "unknown", "until": None, "why": why, "buckets": [], "_pace": None}
 
 
-def _department(name, buckets, now, cfg, config):
+def _department(name, buckets, now, cfg, config, agy_models=None):
     scored = [score_bucket(b, now, cfg) for b in buckets]
     if name == "antigravity":
         by_group: dict[str, list] = {}
@@ -425,7 +447,8 @@ def _department(name, buckets, now, cfg, config):
         level, until = evals[rep]
         out = {"level": level, "until": _iso(until), "why": f"{rep}: {_why(by_group[rep], now)}",
                "buckets": scored, "groups": group_levels,
-               "pick": pick_antigravity(group_levels, config), "_pace": _weekly_pace(by_group[rep])}
+               "model_groups": dict((config or {}).get("antigravity_groups") or DEFAULT_GROUPS),
+               "pick": pick_antigravity(group_levels, config, agy_models), "_pace": _weekly_pace(by_group[rep])}
         return out
     main = [b for b in scored if b["group"] is None]
     level, until = _eval_main(main)
@@ -437,7 +460,8 @@ def _department(name, buckets, now, cfg, config):
     return out
 
 
-def build_report(snapshots, own_buckets, now, config) -> dict:
+def build_report(snapshots, own_buckets, now, config, agy_models=None) -> dict:
+    """agy_models: model ids the Antigravity CLI accepts (None when unknown); picks skip the others."""
     cfg = _cfg(config)
     snapshots = snapshots or {}
     deps = {}
@@ -445,7 +469,7 @@ def build_report(snapshots, own_buckets, now, config) -> dict:
         snap = snapshots.get(name)
         if _fresh(snap, now):
             try:
-                deps[name] = _department(name, snap["buckets"], now, cfg, config)
+                deps[name] = _department(name, snap["buckets"], now, cfg, config, agy_models)
                 continue
             except Exception as exc:  # malformed stored data must not break the report
                 deps[name] = _unknown(f"unreadable data: {type(exc).__name__}")
@@ -458,7 +482,7 @@ def build_report(snapshots, own_buckets, now, config) -> dict:
             deps[name] = _unknown("no data")
         if name == "antigravity":
             deps[name]["groups"] = {}
-            deps[name]["pick"] = pick_antigravity({}, config)
+            deps[name]["pick"] = pick_antigravity({}, config, agy_models)
     if own_buckets:
         deps["max"] = _department("max", own_buckets, now, cfg, config)
     order = sorted(deps, key=lambda n: (LEVEL_RANK[deps[n]["level"]],
@@ -475,7 +499,32 @@ def _fail(msg):
     return {"ok": False, "error": str(msg)[:200]}
 
 
-def _run_cli(argv, env, cwd, timeout, runner):
+def _run_tree(argv, kill=None, **kw):
+    """subprocess.run lookalike that, on timeout, kills the whole process tree before giving up."""
+    timeout = kw.pop("timeout", None)
+    kw.pop("capture_output", None)
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            (kill or (lambda p: p.kill()))(proc)
+        except Exception:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    except BaseException:
+        proc.kill()
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, "")
+
+
+def _run_cli(argv, env, cwd, timeout, runner, kill=None):
+    if runner is None:
+        runner = lambda a, **k: _run_tree(a, kill, **k)
     kwargs = dict(capture_output=True, text=True, encoding="utf-8", errors="replace",
                   timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     if cwd:
@@ -485,9 +534,9 @@ def _run_cli(argv, env, cwd, timeout, runner):
     return runner(argv, **kwargs)
 
 
-def read_antigravity(cmd, env, timeout=20, runner=subprocess.run, clock=time.time) -> dict:
+def read_antigravity(cmd, env, timeout=20, runner=None, clock=time.time, kill=None) -> dict:
     try:
-        proc = _run_cli([*cmd, "-p", "/quota", "--output-format", "json"], env, None, timeout, runner)
+        proc = _run_cli([*cmd, "-p", "/quota", "--output-format", "json"], env, None, timeout, runner, kill)
         payload = _json_obj(proc.stdout)
         if payload is None:
             return _fail(f"no JSON from agy (exit {proc.returncode})")
@@ -499,9 +548,9 @@ def read_antigravity(cmd, env, timeout=20, runner=subprocess.run, clock=time.tim
         return _fail(f"{type(exc).__name__}: {exc}")
 
 
-def read_claude(cmd, env, cwd, timeout=20, runner=subprocess.run, clock=time.time) -> dict:
+def read_claude(cmd, env, cwd, timeout=20, runner=None, clock=time.time, kill=None) -> dict:
     try:
-        proc = _run_cli([*cmd, "-p", "/usage", "--output-format", "json"], env, cwd, timeout, runner)
+        proc = _run_cli([*cmd, "-p", "/usage", "--output-format", "json"], env, cwd, timeout, runner, kill)
         payload = _json_obj(proc.stdout)
         if payload is None:
             return _fail(f"no JSON from claude (exit {proc.returncode})")
@@ -578,8 +627,7 @@ def read_codex(cmd, env, timeout=10, popen=subprocess.Popen, kill=None, clock=ti
 # ----------------------------------------------------------------- snapshot store
 
 _LOCK = threading.Lock()
-_GENERATION = 0
-_READ_GEN: dict[tuple[str, str], int] = {}
+_INFLIGHT: set[tuple[str, str]] = set()
 
 
 def _load_raw(state_path):
@@ -607,52 +655,79 @@ def _atomic_write(path, data):
 
 
 def refresh(readers, state_path, history_path, now, cache_seconds=120, force=False, only=None) -> dict:
-    global _GENERATION
-    seen_gen = _GENERATION
+    """Read the departments that are due, in parallel. _LOCK guards only the state file and the in-flight
+    set, never a reader call: one read per department at a time (a caller that finds one running skips that
+    department), and each finished read is saved on its own, even if the caller stopped waiting."""
     with _LOCK:
         state = _load_raw(state_path)
-        names = [n for n in readers if only is None or n in only]
         due = []
-        for n in names:
-            if _READ_GEN.get((str(state_path), n), -1) > seen_gen:
-                continue  # another caller read it while we waited
+        for n in readers:
+            if only is not None and n not in only:
+                continue
+            key = (str(state_path), n)
+            if key in _INFLIGHT:
+                continue
             entry = state.get(n)
             checked = _num(entry.get("checked_at", entry.get("read_at"))) if isinstance(entry, dict) else None
             if force or checked is None or now - checked > cache_seconds:
                 due.append(n)
-        if not due:
-            return state
+                _INFLIGHT.add(key)
+    if not due:
+        return state
 
-        def run(name):
+    def run(name):
+        try:
             try:
                 res = readers[name]()
-                return res if isinstance(res, dict) else _fail("reader returned no result")
+                res = res if isinstance(res, dict) else _fail("reader returned no result")
             except Exception as exc:
-                return _fail(f"{type(exc).__name__}: {exc}")
+                res = _fail(f"{type(exc).__name__}: {exc}")
+            _save_read(state_path, history_path, name, res, now)
+        except Exception:
+            pass
+        finally:
+            with _LOCK:
+                _INFLIGHT.discard((str(state_path), name))
 
-        with ThreadPoolExecutor(max_workers=len(due)) as pool:
-            results = dict(zip(due, pool.map(run, due)))
-        lines = []
-        for name, res in results.items():
-            prev = state.get(name)
-            if res.get("ok"):
-                state[name] = {**res, "read_at": now, "checked_at": now}
-            elif isinstance(prev, dict) and prev.get("ok") and _num(prev.get("read_at")) is not None \
-                    and now - prev["read_at"] < STALE_SECONDS:
-                state[name] = {**prev, "error": res.get("error", "failed"), "checked_at": now}
-            else:
-                state[name] = {"ok": False, "error": res.get("error", "failed"), "checked_at": now}
-            lines.append(json.dumps({"at": now, "department": name, **{k: v for k, v in res.items() if k != "read_at"}}))
-            _GENERATION += 1
-            _READ_GEN[(str(state_path), name)] = _GENERATION
+    with ThreadPoolExecutor(max_workers=len(due)) as pool:
+        list(pool.map(run, due))
+    with _LOCK:
+        return _load_raw(state_path)
+
+
+def _save_read(state_path, history_path, name, res, now):
+    with _LOCK:
+        state = _load_raw(state_path)
+        prev = state.get(name)
+        if res.get("ok"):
+            state[name] = {**res, "read_at": now, "checked_at": now}
+        elif isinstance(prev, dict) and prev.get("ok") and _num(prev.get("read_at")) is not None                 and now - prev["read_at"] < STALE_SECONDS:
+            state[name] = {**prev, "error": res.get("error", "failed"), "checked_at": now}
+        else:
+            state[name] = {"ok": False, "error": res.get("error", "failed"), "checked_at": now}
         _atomic_write(state_path, state)
         try:
             Path(history_path).parent.mkdir(parents=True, exist_ok=True)
+            line = json.dumps({"at": now, "department": name, **{k: v for k, v in res.items() if k != "read_at"}})
             with open(history_path, "a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
+                fh.write(line + "\n")
         except OSError:
             pass
-        return state
+
+
+def _expired_blocked_bucket(b, now) -> bool:
+    if not isinstance(b, dict):
+        return False
+    left, resets = _num(b.get("left")), _num(b.get("resets_at"))
+    return resets is not None and resets <= now and bool(
+        b.get("blocked_by_provider") or (left is not None and left <= DEFAULT_BUDGET["blocked_left"]))
+
+
+def expired_blocked(entry, now) -> bool:
+    """True when a stored snapshot has a blocked bucket whose reset time has passed: that bucket is stale."""
+    if not isinstance(entry, dict):
+        return False
+    return any(_expired_blocked_bucket(b, now) for b in (entry.get("buckets") or []))
 
 
 def load_state(state_path, now, max_age_seconds=900) -> dict:
@@ -660,6 +735,11 @@ def load_state(state_path, now, max_age_seconds=900) -> dict:
     for name, entry in _load_raw(state_path).items():
         if isinstance(entry, dict) and entry.get("ok") and _num(entry.get("read_at")) is not None \
                 and now - entry["read_at"] <= max_age_seconds:
+            kept = [b for b in entry.get("buckets") or [] if not _expired_blocked_bucket(b, now)]
+            if len(kept) != len(entry.get("buckets") or []):
+                if not kept:
+                    continue  # nothing left to judge: the department reads as unknown until refreshed
+                entry = dict(entry, buckets=kept)
             out[name] = entry
     return out
 

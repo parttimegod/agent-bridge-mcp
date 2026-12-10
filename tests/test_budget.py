@@ -277,6 +277,40 @@ class AntigravityPicks(unittest.TestCase):
         self.assertNotEqual(d["level"], "blocked")
         self.assertEqual(d["pick"]["single"], "gemini-4-argon-high")
 
+    def test_report_names_model_groups_for_quota_by_model(self):
+        d = budget.build_report({"antigravity": snap(budget.parse_antigravity(AGY))}, None, NOW, {})[
+            "departments"]["antigravity"]
+        self.assertEqual(d["model_groups"], budget.DEFAULT_GROUPS)
+        self.assertEqual(budget.model_group("gemini-4-hydrogen-high"), "gemini")
+        self.assertEqual(budget.model_group("claude-sonnet-x"), "third_party")
+        self.assertIsNone(budget.model_group(""))
+        self.assertEqual(budget.model_group("my-hydrogen", {"hydrogen": "custom"}), "custom")
+
+    def test_pick_skips_models_the_cli_does_not_offer(self):
+        offered = ["gemini-4-neon-high", "gemini-4-hydrogen-high", "gemini-pro-orchestrator-argon"]
+        strong = {"strong": "gemini-4-neon-high"}
+        self.assertEqual(budget.pick_antigravity(self.levels(), {"antigravity_tiers": strong}, offered),
+                         {"strong": "gemini-4-neon-high", "team_head": "gemini-4-neon-high",
+                          "single": "gemini-4-hydrogen-high", "team_worker": "gemini-4-hydrogen-high"})
+        for levels in (self.levels(), self.levels(argon="blocked"), self.levels(gemini="blocked")):
+            for tiers in ({}, strong):
+                with self.subTest(levels=levels, tiers=tiers):
+                    pick = budget.pick_antigravity(levels, {"antigravity_tiers": tiers}, offered)
+                    self.assertTrue(set(pick.values()) <= set(offered), pick)
+        # Nothing configured is offered: fall back to a Gemini model the CLI lists.
+        odd = {"antigravity_tiers": {"top": "gone-a", "strong": "", "standard": "gone-b"}}
+        self.assertEqual(set(budget.pick_antigravity(self.levels(), odd, ["claude-x", "gemini-y"]).values()),
+                         {"gemini-y"})
+        # An empty list knows nothing, like None.
+        self.assertEqual(budget.pick_antigravity(self.levels(), {}, []), budget.pick_antigravity(self.levels(), {}))
+
+    def test_report_picks_follow_the_offered_models(self):
+        offered = ["gemini-4-neon-high", "gemini-4-hydrogen-high"]
+        fresh = budget.build_report({"antigravity": snap(budget.parse_antigravity(AGY))}, None, NOW, {}, offered)
+        empty = budget.build_report({}, None, NOW, {}, offered)
+        for report in (fresh, empty):
+            self.assertNotIn("gemini-4-argon-high", report["departments"]["antigravity"]["pick"].values())
+
 
 class Readers(unittest.TestCase):
     def runner(self, stdout, code=0, exc=None):
@@ -426,6 +460,46 @@ class Store(unittest.TestCase):
             x.join()
         self.assertEqual(self.n["a"], 1)
 
+    def test_hung_reader_blocks_neither_siblings_nor_later_callers(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        hang_calls = []
+
+        def hang():
+            hang_calls.append(1)
+            release.wait(10)
+            return {"ok": False, "error": "late"}
+        rd = {"a": hang, "b": self.reader("b")}
+        worker = threading.Thread(target=budget.refresh, args=(rd, self.state, self.hist, 1000.0), daemon=True)
+        worker.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and "b" not in budget._load_raw(self.state):
+            time.sleep(0.02)
+        self.assertTrue(budget._load_raw(self.state)["b"]["ok"])  # saved while a still hangs
+        started = time.monotonic()
+        st = budget.refresh(rd, self.state, self.hist, 1500.0, force=True)  # a is skipped, b is read again
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual((len(hang_calls), self.n["b"]), (1, 2))
+        self.assertNotIn("a", st)
+        release.set()
+        worker.join(5)
+        self.assertFalse(budget._load_raw(self.state)["a"]["ok"])
+        self.assertEqual(budget._INFLIGHT, set())
+
+    def test_run_tree_kills_the_process_on_timeout(self):
+        import sys
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            budget._run_tree([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1,
+                             stdin=subprocess.DEVNULL)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_run_tree_returns_output(self):
+        import sys
+        done = budget._run_tree([sys.executable, "-c", "print('hi')"], timeout=10, text=True,
+                                stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertEqual((done.stdout.strip(), done.returncode), ("hi", 0))
+
     def test_failed_read_keeps_young_data_only(self):
         budget.refresh({"a": self.reader("a")}, self.state, self.hist, 1000.0)
         st = budget.refresh({"a": self.reader("a", ok=False)}, self.state, self.hist, 1200.0)
@@ -449,6 +523,21 @@ class Store(unittest.TestCase):
         self.assertEqual(budget.load_state(self.state, 1900.0), {"a": budget.load_state(self.state, 1900.0)["a"]})
         self.assertEqual(budget.load_state(self.state, 1901.0), {})
         self.assertEqual(budget.load_state(Path(self.tmp.name) / "missing.json", 0), {})
+
+    def test_load_state_expires_per_bucket_not_per_snapshot(self):
+        def bucket(window, left, resets):
+            return {"window_minutes": window, "left": left, "resets_at": resets, "group": None,
+                    "blocked_by_provider": False}
+        entry = {"ok": True, "read_at": 1_700_000_000.0, "checked_at": 1_700_000_000.0,
+                 "buckets": [bucket(300, 0.0, 1_700_000_100.0), bucket(10080, 0.0, 1_700_900_000.0)]}
+        Path(self.state).write_text(json.dumps({"a": entry}), encoding="utf-8")
+        kept = budget.load_state(self.state, 1_700_000_200.0)["a"]["buckets"]
+        self.assertEqual([b["window_minutes"] for b in kept], [10080])
+        report = budget.build_report({"codex": budget.load_state(self.state, 1_700_000_200.0)["a"]}, None, 1_700_000_200.0, {})
+        self.assertEqual(report["departments"]["codex"]["level"], "blocked")
+        only_expired = {"a": {**entry, "buckets": [bucket(300, 0.0, 1_700_000_100.0)]}}
+        Path(self.state).write_text(json.dumps(only_expired), encoding="utf-8")
+        self.assertEqual(budget.load_state(self.state, 1_700_000_200.0), {})
 
     def test_history_line(self):
         budget.refresh({"a": self.reader("a"), "b": self.reader("b", ok=False)}, self.state, self.hist, 1000.0)

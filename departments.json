@@ -1,0 +1,314 @@
+{
+  "version": 1,
+  "departments": {
+    "codex": {
+      "family": "openai",
+      "quota_key": "codex",
+      "max_parallel": 2,
+      "start_spacing_seconds": 0,
+      "speed_class": 2,
+      "team": true,
+      "models": {
+        "S": "",
+        "M": "",
+        "L": ""
+      },
+      "efforts": {
+        "S": "low",
+        "M": "medium",
+        "L": "high"
+      },
+      "modes": {
+        "read-only": {
+          "caps": [
+            "read",
+            "web"
+          ],
+          "verified": {
+            "web": "2026-12-06"
+          }
+        },
+        "workspace-write": {
+          "caps": [
+            "read",
+            "edit",
+            "shell",
+            "tests",
+            "web"
+          ],
+          "verified": {
+            "read": "2026-11-19",
+            "edit": "2026-11-19",
+            "shell": "2026-11-19",
+            "tests": "2026-11-19",
+            "web": "2026-12-06"
+          }
+        }
+      }
+    },
+    "claude": {
+      "family": "anthropic",
+      "quota_key": "claude",
+      "max_parallel": 2,
+      "start_spacing_seconds": 0,
+      "speed_class": 2,
+      "team": false,
+      "models": {
+        "S": "haiku",
+        "M": "sonnet",
+        "L": "opus"
+      },
+      "efforts": {
+        "S": "",
+        "M": "",
+        "L": ""
+      },
+      "modes": {
+        "read": {
+          "caps": [
+            "read",
+            "web",
+            "private_data"
+          ],
+          "verified": {
+            "read": "2026-11-19"
+          }
+        },
+        "edit": {
+          "caps": [
+            "read",
+            "edit",
+            "web",
+            "private_data"
+          ],
+          "verified": {
+            "read": "2026-11-19",
+            "edit": "2026-11-19"
+          }
+        },
+        "auto": {
+          "caps": [
+            "read",
+            "edit",
+            "shell",
+            "tests",
+            "web",
+            "private_data"
+          ],
+          "verified": {
+            "read": "2026-11-19",
+            "edit": "2026-11-19",
+            "shell": "2026-11-19",
+            "tests": "2026-11-19"
+          }
+        }
+      }
+    },
+    "antigravity": {
+      "family": "google",
+      "quota_key": "antigravity",
+      "max_parallel": 2,
+      "start_spacing_seconds": 5,
+      "speed_class": 1,
+      "team": true,
+      "models": {
+        "S": "",
+        "M": "",
+        "L": ""
+      },
+      "efforts": {
+        "S": "",
+        "M": "",
+        "L": ""
+      },
+      "modes": {
+        "plan": {
+          "caps": [
+            "read",
+            "web"
+          ],
+          "verified": {
+            "read": "2026-11-19",
+            "web": "2026-12-06"
+          }
+        },
+        "accept-edits": {
+          "caps": [
+            "read",
+            "edit",
+            "web"
+          ],
+          "verified": {
+            "read": "2026-11-19",
+            "edit": "2026-11-19",
+            "web": "2026-12-06"
+          }
+        }
+      }
+    }
+  },
+  "self": {
+    "claude-code": {
+      "family": "anthropic",
+      "quota_key": "max",
+      "max_parallel": 3,
+      "speed_class": 1,
+      "caps": [
+        "read",
+        "edit",
+        "shell",
+        "tests",
+        "web",
+        "session_tools",
+        "private_data"
+      ],
+      "models": {
+        "S": "haiku",
+        "M": "sonnet",
+        "L": "sonnet"
+      }
+    },
+    "antigravity": {
+      "family": "google",
+      "quota_key": "antigravity",
+      "max_parallel": 2,
+      "speed_class": 1,
+      "caps": [
+        "read",
+        "edit",
+        "shell",
+        "tests",
+        "web",
+        "session_tools"
+      ],
+      "models": {
+        "S": "",
+        "M": "",
+        "L": ""
+      }
+    },
+    "codex": {
+      "family": "openai",
+      "quota_key": "codex",
+      "max_parallel": 2,
+      "speed_class": 1,
+      "caps": [
+        "read",
+        "edit",
+        "shell",
+        "tests",
+        "web",
+        "session_tools"
+      ],
+      "models": {
+        "S": "",
+        "M": "",
+        "L": ""
+      }
+    }
+  },
+  "costs": {
+    "codex": {
+      "": {
+        "S": [
+          0.03,
+          0.005
+        ],
+        "M": [
+          0.07,
+          0.012
+        ],
+        "L": [
+          0.15,
+          0.025
+        ]
+      }
+    },
+    "claude": {
+      "haiku": {
+        "S": [
+          0.01,
+          0.002
+        ]
+      },
+      "sonnet": {
+        "M": [
+          0.04,
+          0.006
+        ]
+      },
+      "opus": {
+        "L": [
+          0.1,
+          0.015
+        ]
+      }
+    },
+    "antigravity": {
+      "": {
+        "S": [
+          0.015,
+          0.002
+        ],
+        "M": [
+          0.03,
+          0.004
+        ],
+        "L": [
+          0.06,
+          0.008
+        ]
+      }
+    },
+    "self:claude-code": {
+      "haiku": {
+        "S": [
+          0.003,
+          0.0005
+        ]
+      },
+      "sonnet": {
+        "M": [
+          0.01,
+          0.002
+        ],
+        "L": [
+          0.02,
+          0.004
+        ]
+      }
+    },
+    "self:antigravity": {
+      "": {
+        "S": [
+          0.015,
+          0.002
+        ],
+        "M": [
+          0.03,
+          0.004
+        ],
+        "L": [
+          0.06,
+          0.008
+        ]
+      }
+    },
+    "self:codex": {
+      "": {
+        "S": [
+          0.03,
+          0.005
+        ],
+        "M": [
+          0.07,
+          0.012
+        ],
+        "L": [
+          0.15,
+          0.025
+        ]
+      }
+    }
+  }
+}

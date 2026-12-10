@@ -1,10 +1,30 @@
-config.json
-data/
-*.db
-logs/
-.venv/
+# Python
 __pycache__/
+*.pyc
+.venv/
+.pytest_cache/
 *.egg-info/
-worker_notes.md
-*.tmp
+
+# Runtime state: jobs, locks, quota history, delegation logs
+data/
+
+# Local backups and traffic captures
+*.bak*
+mitm_mcp_traffic.db
+
+# Tool folders
 .serena/
+.claude/
+
+# Worktrees
+.worktrees/
+
+# Environment files (examples stay tracked)
+.env
+.env.*
+!.env.example
+
+# Local configuration and notes (see config.example.json)
+config.json
+worker_notes.md
+.venv-check/

@@ -1,18 +1,15 @@
 """agent-bridge-mcp: unified parallel cross-agent orchestrator MCP server.
 
 Allows one orchestrator (Claude Code, Codex, or Antigravity) to delegate tasks
-in parallel to the other AI coding agents plus local Ollama/OpenCode workers
-to maximize speed and save frontier tokens.
+in parallel to the other AI coding agents.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import ctypes
-import errno
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
-import inspect
 import re
 import statistics
 import subprocess
@@ -22,13 +19,21 @@ import shutil
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import budget
+import capabilities
+import dispatch
+import jobstore
+import jury
+import secrets_guard
+import worktrees
+from costs import CostModel
+from peek import peek
+from plans import _file_lock
 
 try:  # pragma: no cover - exercised in real MCP runtime
     try:
@@ -50,8 +55,110 @@ except Exception:  # pragma: no cover - allows unit tests without mcp installed
             raise SystemExit("Missing dependency: install with `uv pip install mcp`.")
 
 PROJECT_DIR = Path(__file__).resolve().parent
+AI_CODING_ROOT = Path(os.environ.get("AI_CODING_ROOT") or Path(__file__).resolve().parent)
 CONFIG_PATH = Path(os.environ.get("AGENT_BRIDGE_CONFIG_PATH", PROJECT_DIR / "config.json"))
+
+BRIDGE_VERSION = "0.5.0"
+MAX_DEPTH = int(os.environ.get("AGENT_BRIDGE_MAX_DEPTH", "1"))
+CURRENT_DEPTH = int(os.environ.get("AGENT_BRIDGE_DEPTH", "0"))
+ALLOWED_CODEX_SANDBOXES = {"read-only", "workspace-write", "danger-full-access"}
+# Departments that may never see private material; the caller must use claude or do the work itself.
+PRIVATE_BLOCKED_AGENTS = frozenset({"codex", "antigravity"})
+# Deny rules for every Claude department run (--disallowedTools). Read() and Edit() rules cover
+# Claude's own file tools only: Bash cannot be path-filtered, so a `cat` of these files still works.
+# This closes the easy route, it is not a sandbox. No Grep()/Write() rules: Claude Code documents that
+# Edit() rules cover all built-in edit tools (Write included), that Read() deny rules are applied to
+# Grep/Glob too (best effort), and that Grep(path)/Write(path) rules never match anything.
+CLAUDE_DENY_RULES = tuple(f"{tool}({path})" for path in (
+    "~/.claude*/.credentials.json", "~/.codex/auth.json", "~/.gemini/oauth_creds.json", "~/.ssh/**")
+    for tool in ("Read", "Edit"))
+ALLOWED_CLAUDE_MODES = {"read", "edit", "auto", "manual", "dontAsk", "bypassPermissions"}
+ALLOWED_AGY_MODES = {"plan", "accept-edits", "auto"}
+
+DEFAULT_ALLOWED_MODES = {
+    "codex": ["read-only", "workspace-write"],
+    "claude": ["read", "edit", "auto", "manual", "dontAsk"],
+    "antigravity": ["plan", "accept-edits"],
+}
+_LOOP_PRIMITIVES: dict[int, dict[str, Any]] = {}
 _CONFIG_ERROR = ""
+_WINDOWS_JOB = None
+
+
+def _loop_primitive(name, factory):
+    loop = asyncio.get_running_loop()
+    entry = _LOOP_PRIMITIVES.setdefault(id(loop), {"loop": loop})
+    if name not in entry:
+        entry[name] = factory()
+    return entry[name]
+
+
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOB_TASKS: dict[str, asyncio.Task[dict[str, Any]]] = {}
+
+DELEGATION_GUARD_HEADER = (
+    "[Subagent Boundary] You were invoked as a delegated worker via agent-bridge. "
+    "Complete the task directly and do NOT re-delegate via agent-bridge."
+    " Do not spawn subagents or background agents."
+    " Run every shell command in the foreground; never start background commands, "
+    "because the job ends with your last message."
+)
+
+server = FastMCP("agent-bridge-mcp")
+
+TEAM_DEFAULTS = {
+    "codex": ("gpt-6.2-astra", "gpt-6.2-sol"),
+    "antigravity": ("gemini-4-argon-high", "gemini-4-hydrogen-high"),
+}
+
+
+def _team_models(agent, config, available=None):
+    """available: Antigravity model ids the CLI accepts; a configured model it does not offer is replaced."""
+    head, worker = TEAM_DEFAULTS[agent]
+    models = {"head": config.get(f"{agent}_team_model", head),
+              "worker": config.get(f"{agent}_team_worker_model", worker)}
+    if agent == "antigravity" and available:
+        fallback = budget.pick_antigravity({}, config, available)
+        if models["head"] not in available:
+            models["head"] = fallback["team_head"]
+        if models["worker"] not in available:
+            models["worker"] = fallback["team_worker"]
+    return models
+
+
+# agy ends a headless turn, with no answer, on the first tool call that needs approval; these lines
+# keep the model away from such calls and ask for the answer as the last message.
+AGY_WEB_RULE = ("Web: search_web finds pages; to open a page or PDF and read its actual text, call the MCP "
+                "tool web-fetch/fetch_url (arguments: url, optional start and max_chars to page through long "
+                "documents). Cite the canonical URL you opened, not search redirect links. ")
+AGY_RUN_RULES = {
+    "plan": ("This run is read-only and cannot ask for approval: read any file by absolute path, but do not "
+             "edit files, run shell commands or call any other MCP tool; such calls are refused. "
+             + AGY_WEB_RULE + "End your turn with the complete answer as your final message."),
+    "accept-edits": ("This run cannot ask for approval: read any file and edit files inside the working "
+                     "folder, but do not run shell commands, call any other MCP tool or edit anything outside "
+                     "the working folder; such calls are refused. " + AGY_WEB_RULE
+                     + "End your turn with a short summary of what you changed."),
+}
+
+
+def _worker_prompt(agent, prompt, team, worker="", mode=""):
+    header = DELEGATION_GUARD_HEADER
+    if team:
+        worker = worker or _team_models(agent, _load_config())["worker"]
+        header = ("[Team lead] An orchestrator gave you this job. Where its parts are independent, "
+                  "do it with your own built-in sub-agents: split it, give each part to a sub-agent "
+                  f"(use {worker} for them unless the task names another), check their work, and "
+                  "answer in the requested format. Never call agent-bridge tools, "
+                  "and never start another top-level agent.")
+    rules = AGY_RUN_RULES.get(mode) if agent == "antigravity" else None
+    if rules:
+        header = f"{header}\n{rules}"
+    return f"{header}\n\n{prompt}"
+
+
+def _json_dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _load_config() -> dict[str, Any]:
@@ -67,139 +174,6 @@ def _load_config() -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         _CONFIG_ERROR = f"{type(exc).__name__}: {exc}"
         return {}
-
-
-def _home_dir() -> Path:
-    for key in ("AGENT_BRIDGE_HOME", "AI_CODING_ROOT"):
-        raw = os.environ.get(key, "").strip()
-        if raw:
-            p = Path(os.path.expandvars(os.path.expanduser(raw)))
-            return p if p.is_absolute() else (PROJECT_DIR / p)
-    cfg_home = _load_config().get("home_dir")
-    if isinstance(cfg_home, str) and cfg_home.strip():
-        p = Path(os.path.expandvars(os.path.expanduser(cfg_home.strip())))
-        return p if p.is_absolute() else (PROJECT_DIR / p)
-    return PROJECT_DIR
-
-
-_IMPORT_ENV_HOME = (
-    os.environ.get("AGENT_BRIDGE_HOME", "").strip(),
-    os.environ.get("AI_CODING_ROOT", "").strip(),
-)
-_IMPORT_AI_CODING_ROOT = _home_dir()
-AI_CODING_ROOT = _IMPORT_AI_CODING_ROOT
-
-
-def _effective_home_dir() -> Path:
-    if AI_CODING_ROOT != _IMPORT_AI_CODING_ROOT:
-        return AI_CODING_ROOT
-    current_env = (
-        os.environ.get("AGENT_BRIDGE_HOME", "").strip(),
-        os.environ.get("AI_CODING_ROOT", "").strip(),
-    )
-    cfg_home = _load_config().get("home_dir")
-    if current_env != _IMPORT_ENV_HOME or (isinstance(cfg_home, str) and cfg_home.strip()):
-        return _home_dir()
-    return AI_CODING_ROOT
-
-
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-if OLLAMA_BASE_URL.endswith("/v1"):
-    OLLAMA_API_ROOT = OLLAMA_BASE_URL[:-3]
-else:
-    OLLAMA_API_ROOT = OLLAMA_BASE_URL
-
-BRIDGE_VERSION = "0.4.0"
-MAX_DEPTH = int(os.environ.get("AGENT_BRIDGE_MAX_DEPTH", "1"))
-CURRENT_DEPTH = int(os.environ.get("AGENT_BRIDGE_DEPTH", "0"))
-ALLOWED_CODEX_SANDBOXES = {"read-only", "workspace-write", "danger-full-access"}
-ALLOWED_CLAUDE_MODES = {"read", "edit", "auto", "manual", "dontAsk", "bypassPermissions"}
-ALLOWED_AGY_MODES = {"plan", "accept-edits", "auto"}
-
-DEFAULT_ALLOWED_MODES = {
-    "codex": ["read-only", "workspace-write"],
-    "claude": ["read", "edit", "auto", "manual", "dontAsk"],
-    "antigravity": ["plan", "accept-edits"],
-    "local": ["fast", "workspace", "workspace-write"],
-}
-_LOOP_PRIMITIVES: dict[int, dict[str, Any]] = {}
-_WINDOWS_JOB = None
-
-
-def _loop_primitive(name, factory):
-    loop = asyncio.get_running_loop()
-    entry = _LOOP_PRIMITIVES.setdefault(id(loop), {"loop": loop})
-    if name not in entry:
-        entry[name] = factory()
-    return entry[name]
-
-
-def _gpu_lock():
-    return _loop_primitive("gpu", asyncio.Lock)
-
-_JOBS: dict[str, dict[str, Any]] = {}
-_JOB_TASKS: dict[str, asyncio.Task[dict[str, Any]]] = {}
-
-DELEGATION_GUARD_HEADER = (
-    "[Subagent Boundary] You were invoked as a delegated worker via agent-bridge. "
-    "Complete the task directly and do NOT re-delegate via agent-bridge or local-llm."
-    " Do not spawn subagents or background agents."
-)
-
-server = FastMCP("agent-bridge-mcp")
-
-TEAM_DEFAULTS = {
-    "codex": ("gpt-6.2-astra", "gpt-6.2-sol"),
-    "antigravity": ("gemini-4-argon-high", "gemini-4-hydrogen-high"),
-}
-
-
-def _team_models(agent, config):
-    head, worker = TEAM_DEFAULTS[agent]
-    return {"head": config.get(f"{agent}_team_model", head),
-            "worker": config.get(f"{agent}_team_worker_model", worker)}
-
-
-def _worker_prompt(agent, prompt, team, worker=""):
-    header = DELEGATION_GUARD_HEADER
-    if team:
-        worker = worker or _team_models(agent, _load_config())["worker"]
-        header = ("[Team lead] An orchestrator gave you this job. Where its parts are independent, "
-                  "do it with your own built-in sub-agents: split it, give each part to a sub-agent "
-                  f"(use {worker} for them unless the task names another), check their work, and "
-                  "answer in the requested format. Never call agent-bridge or local-llm tools, "
-                  "and never start another top-level agent.")
-    return f"{header}\n\n{prompt}"
-
-
-def _json_dumps(payload: Any) -> str:
-    return json.dumps(payload, ensure_ascii=False)
-
-
-def _default_local_model() -> str:
-    env_val = os.environ.get("AGENT_BRIDGE_LOCAL_MODEL", "").strip()
-    if env_val:
-        return env_val
-    cfg = _load_config()
-    cfg_val = str(cfg.get("default_local_model") or "").strip()
-    return cfg_val or "qwen3.5:9b"
-
-
-def _default_context_length() -> int:
-    cfg = _load_config()
-    return int(os.environ.get("OLLAMA_CONTEXT_LENGTH", cfg.get("ollama_context_length", 32768)))
-
-
-def _local_worker_rules() -> str:
-    """Rules prepended to local workspace prompts (OpenCode v2 here ignores a global AGENTS.md)."""
-    raw = str(_load_config().get("local_worker_rules_file") or "local_worker_rules.md").strip()
-    path = Path(raw)
-    if not path.is_absolute():
-        path = PROJECT_DIR / path
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
 
 
 # A delegated Claude worker can run on a different account: its own Claude Code profile
@@ -258,30 +232,6 @@ def _check_depth() -> dict[str, Any] | None:
     return None
 
 
-_ALLOWED_CMD_RE = re.compile(r"^[A-Za-z0-9._/\\][A-Za-z0-9._/\\ =+@:-]*$")
-FORBIDDEN_PROMPT_PREFIXES = (
-    ".claude", ".codex", ".gemini", ".ssh", ".antigravity",
-    ".aws", ".azure", ".gnupg", ".kube", ".docker",
-)
-FORBIDDEN_PROMPT_NAMES = {
-    ".npmrc", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".envrc",
-}
-
-
-def _validate_allowed_commands(raw: str) -> list[str]:
-    if raw is None:
-        return []
-    if not isinstance(raw, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-        raise ValueError("Invalid field: allowed_commands")
-    entries = [part.strip() for part in raw.split(",") if part.strip()]
-    if len(entries) > 20:
-        raise ValueError("Invalid field: allowed_commands")
-    for entry in entries:
-        if len(entry) > 80 or not _ALLOWED_CMD_RE.fullmatch(entry):
-            raise ValueError("Invalid field: allowed_commands")
-    return entries
-
-
 def _validate_arguments(**values):
     for field, value in values.items():
         if value not in (None, "") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}", str(value)):
@@ -295,8 +245,7 @@ def _validate_cwd(cwd: str) -> tuple[str | None, dict[str, Any] | None]:
         try:
             target = str(Path.cwd())
         except OSError:
-            home_root = _effective_home_dir()
-            target = str(home_root if home_root.is_dir() else PROJECT_DIR)
+            target = str(AI_CODING_ROOT if AI_CODING_ROOT.is_dir() else PROJECT_DIR)
     p = Path(target)
     if not p.is_dir():
         return None, {"ok": False, "error": "INVALID_CWD", "detail": f"Directory does not exist: {target}"}
@@ -346,76 +295,6 @@ def _resolve_agy() -> str | None:
         default = Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe"
         return str(default) if default.is_file() else None
     return None
-
-
-def _opencode_version_key(path: Path) -> tuple[tuple[int, ...], str]:
-    folder = path.parent.name
-    ver_part = folder.partition("-")[0]
-    nums = tuple(int(x) for x in re.findall(r"\d+", ver_part))
-    return (nums, folder)
-
-
-def _resolve_opencode_v2() -> str | None:
-    override = os.environ.get("OPENCODE_V2_BIN", "").strip()
-    if override and Path(override).is_file():
-        return override
-    raw_cfg = _load_config().get("opencode_path")
-    cfg_path = raw_cfg.strip() if isinstance(raw_cfg, str) else ""
-    if cfg_path:
-        expanded = Path(os.path.expandvars(os.path.expanduser(cfg_path)))
-        if expanded.is_file():
-            return str(expanded)
-    appdata = os.environ.get("APPDATA", "").strip()
-    if appdata:
-        cli_root = Path(appdata) / "ai.opencode.desktop" / "cli"
-        if cli_root.is_dir():
-            candidates = sorted(
-                (p for p in cli_root.glob("*/opencode-cli.exe") if p.is_file()),
-                key=_opencode_version_key,
-                reverse=True,
-            )
-            if candidates:
-                return str(candidates[0])
-    return shutil.which("opencode-cli")
-
-
-def _resolve_opencode() -> str | None:
-    override = os.environ.get("OPENCODE_BIN", "").strip()
-    if override and Path(override).is_file():
-        return override
-    v2_bin = _resolve_opencode_v2()
-    if v2_bin:
-        return v2_bin
-    local_bin = _effective_home_dir() / "bin" / "opencode" / ("opencode.exe" if os.name == "nt" else "opencode")
-    if local_bin.is_file():
-        return str(local_bin)
-    return shutil.which("opencode")
-
-
-def _is_opencode_v2(opencode_bin: str) -> bool:
-    name = Path(opencode_bin).name.lower()
-    return "opencode-cli" in name or os.environ.get("OPENCODE_FORCE_V2") == "1"
-
-
-def _ensure_ollama() -> dict[str, Any]:
-    helpers_dir = _effective_home_dir() / "helpers"
-    if not (helpers_dir / "ensure_ollama.py").is_file():
-        return {"ok": True, "managed": False}
-    try:
-        if str(helpers_dir) not in sys.path:
-            sys.path.insert(0, str(helpers_dir))
-        from ensure_ollama import ensure_ollama_running  # type: ignore[import-not-found]
-        kwargs = {"base_url": f"{OLLAMA_API_ROOT}/v1", "context_length": _default_context_length()}
-        signature = inspect.signature(ensure_ollama_running)
-        supports_kwargs = any(p.kind == p.VAR_KEYWORD for p in signature.parameters.values())
-        cfg = _load_config()
-        for key, value in (("wait_seconds", cfg.get("ollama_start_wait_seconds", 60)),
-                           ("takeover", cfg.get("ollama_takeover", "never"))):
-            if supports_kwargs or key in signature.parameters:
-                kwargs[key] = value
-        return ensure_ollama_running(**kwargs)
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
 
 
 def subprocess_create_no_window() -> int:
@@ -540,10 +419,17 @@ def _job_process_count(job):
 
 
 async def _run_subprocess(cmd, cwd, stdin_text, timeout_seconds,
-                          env_extra=None, env_remove_prefixes=()) -> dict[str, Any]:
+                          env_extra=None, env_remove_prefixes=(),
+                          output_paths: tuple[Path, Path] | None = None) -> dict[str, Any]:
     started = time.monotonic()
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+    with ExitStack() as stack:
         try:
+            stdout, stderr = (
+                stack.enter_context(path.open("a+b") if path else tempfile.TemporaryFile())
+                for path in output_paths or (None, None)
+            )
+            stdout_start = stdout.seek(0, os.SEEK_END)
+            stderr_start = stderr.seek(0, os.SEEK_END)
             proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=stdout, stderr=stderr,
                 env=_child_env(env_extra, env_remove_prefixes),
@@ -583,8 +469,9 @@ async def _run_subprocess(cmd, cwd, stdin_text, timeout_seconds,
                     await asyncio.sleep(0.05)
                 if count:
                     warnings.append(f"LEFTOVER_PROCESSES: {count} still running after the worker exited")
-            stdout.seek(0)
-            stderr.seek(0)
+            # Resume turns share a log, while each parser consumes only its own turn.
+            stdout.seek(stdout_start)
+            stderr.seek(stderr_start)
             result = {
                 "ok": error is None and proc.returncode == 0, "returncode": proc.returncode,
                 "stdout": stdout.read().decode("utf-8", errors="replace"),
@@ -647,6 +534,24 @@ def _reset_time(text, now=None):
     if match and any(match.groups()):
         h, m, sec = (int(v or 0) for v in match.groups())
         return now + h * 3600 + m * 60 + sec
+    match = re.search(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b(?:\s*\(([A-Za-z_]+(?:/[A-Za-z_+\-0-9]+)+|UTC)\))?",
+                      text, re.I)
+    if match:
+        hour, minute, meridiem, zone = match.groups()
+        hour, minute = int(hour), int(minute or 0)
+        if 1 <= hour <= 12 and minute < 60:
+            hour = hour % 12 + (12 if meridiem.lower() == "pm" else 0)
+            tz = None
+            if zone:
+                try:
+                    tz = ZoneInfo(zone)
+                except Exception:
+                    tz = None
+            current = datetime.fromtimestamp(now, tz) if tz else datetime.fromtimestamp(now)
+            reset = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if reset.timestamp() <= now:
+                reset += timedelta(days=1)
+            return reset.timestamp()
     match = re.search(
         r"try again at\s+([A-Za-z]{3})\s+(\d+)(?:st|nd|rd|th)?,\s*(\d{4})\s+(\d+:\d{2}\s*[AP]M)",
         text, re.I)
@@ -689,11 +594,29 @@ def _usage(values, mapping):
 
 
 def _parse_claude_output(res: dict[str, Any]) -> dict[str, Any]:
-    parsed = _extract_last_json_object(res.get("stdout", ""))
+    stdout = res.get("stdout", "")
+    events = _json_events(stdout)
+    parsed = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    streamed = any(e.get("type") in ("system", "assistant", "user") for e in events)
+    if parsed is None and not streamed:
+        parsed = _extract_last_json_object(stdout)
     result = _process_result(res, "claude")
     result["meta"] = {"profile": _claude_profile_dir() or "orchestrator"}
-    if parsed is None:
-        result["output"] = res.get("stdout", "").strip()
+    if parsed is None and streamed:
+        # The stream stopped before its result event (a timeout or a crash): keep the text it streamed.
+        texts = [block.get("text", "") for e in events if e.get("type") == "assistant"
+                 for block in ((e.get("message") or {}).get("content") or [])
+                 if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)]
+        result["output"] = "\n\n".join(t.strip() for t in texts if t.strip())
+        init = next((e for e in events if e.get("type") == "system" and e.get("session_id")), None)
+        if init:
+            result["session_id"] = init["session_id"]
+        if result["output"]:
+            result["warnings"].append("PARTIAL_OUTPUT: claude stopped before its final result; this is the text it had streamed")
+        _failure(result, res.get("stderr") or res.get("detail") or "claude stopped without a result event",
+                 res, res.get("error") or ("WORKER_ERROR" if result["ok"] else None), error_text="")
+    elif parsed is None:
+        result["output"] = stdout.strip()
         if not result["ok"]:
             _failure(result, res.get("stderr") or result["output"], res, res.get("error"), error_text="")
     else:
@@ -710,8 +633,8 @@ def _parse_claude_output(res: dict[str, Any]) -> dict[str, Any]:
                        "cacheReadInputTokens": "cache_read", "cacheCreationInputTokens": "cache_write"}
             for model_usage in models.values():
                 if isinstance(model_usage, dict):
-                    for key, value in _usage(model_usage, mapping).items():
-                        usage[key] = usage.get(key, 0) + value
+                    for key, amount in _usage(model_usage, mapping).items():
+                        usage[key] = usage.get(key, 0) + amount
             if isinstance(parsed.get("total_cost_usd"), (float, int)):
                 usage["cost_usd"] = parsed["total_cost_usd"]
             result["usage"] = usage
@@ -747,24 +670,82 @@ def _parse_claude_output(res: dict[str, Any]) -> dict[str, Any]:
                     error = "AUTH_REQUIRED"
             _failure(result, text, res, error, error_text=str(parsed.get("result") or "") if parsed.get("is_error") else "")
     if result.get("error") == "AUTH_REQUIRED":
-        result["detail"] = (result.get("detail", "") + " Log in to the worker profile: set CLAUDE_CONFIG_DIR to that profile folder, run 'claude /login', then clear the cooldown.")
+        result["detail"] = (result.get("detail", "") + f" Run {PROJECT_DIR / 'login-claude-worker.ps1'} to log in to the worker profile.")
     return result
 
 
+# agy reports a call that needed approval in a headless run as "user denied" (and ends the turn), and a call
+# that a deny rule stopped as "Permission denied ... deny rule" (and goes on).
+AGY_DENIAL = re.compile(r'permission check failed for (\w+) "(.*?)": (user denied|Permission denied)', re.S)
+
+
+def _agy_stream(stdout):
+    """Read agy's stream-json events; None when stdout holds no events (an envelope or plain text)."""
+    events = [event for event in _json_events(stdout) if isinstance(event.get("event"), str)]
+    if not events:
+        return None
+    info = {"result": None, "conversation_id": "", "refused": [], "blocked": [], "partial": ""}
+    texts = {}
+    for event in events:
+        if event["event"] == "init":
+            info["conversation_id"] = str(event.get("conversation_id") or "")
+        elif event["event"] == "result" and isinstance(event.get("result"), dict):
+            info["result"] = event["result"]
+        step = event.get("step_update")
+        if not isinstance(step, dict):
+            continue
+        if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
+            texts[step.get("step_index")] = texts.get(step.get("step_index"), "") + step["text_delta"]
+        tool = step.get("tool_info")
+        error = tool.get("error") if isinstance(tool, dict) else None
+        match = AGY_DENIAL.search(str(error.get("message") or "")) if isinstance(error, dict) else None
+        if match:
+            target = " ".join(match[2].split())
+            call = f"{match[1]}({target[:157] + '...' if len(target) > 160 else target})"
+            bucket = info["refused"] if match[3] == "user denied" else info["blocked"]
+            if call not in bucket:
+                bucket.append(call)
+    if texts:
+        info["partial"] = list(texts.values())[-1]
+    return info
+
+
 def _parse_agy_output(res: dict[str, Any]) -> dict[str, Any]:
-    parsed = _extract_last_json_object(res.get("stdout", ""))
+    stream = _agy_stream(res.get("stdout", ""))
+    parsed = stream["result"] if stream else _extract_last_json_object(res.get("stdout", ""))
     result = _process_result(res, "antigravity")
-    if parsed is not None and ("status" in parsed or "response" in parsed or "error" in parsed):
+    if stream is not None and parsed is None:
+        # The stream stopped before its result event (a timeout or a crash): keep the answer text it streamed.
+        result["output"] = stream["partial"].strip()
+        result["session_id"] = stream["conversation_id"] or None
+        if result["output"]:
+            result["warnings"].append("PARTIAL_OUTPUT: agy stopped before its final result; this is the text it had streamed")
+        _failure(result, res.get("stderr") or res.get("detail") or "agy stopped without a result event",
+                 res, res.get("error") or ("WORKER_ERROR" if result["ok"] else None))
+        # Kept for _run_antigravity, which resumes such a run once; _finalize drops it.
+        result["_no_result"] = res.get("error") not in ("TIMEOUT", "CANCELLED")
+    elif parsed is not None and ("status" in parsed or "response" in parsed or "error" in parsed):
         result["output"] = str(parsed.get("response") or "").strip()
         result["ok"] = result["ok"] and not parsed.get("error") and str(parsed.get("status", "SUCCESS")).upper() == "SUCCESS"
-        result["session_id"] = parsed.get("conversation_id")
+        result["session_id"] = parsed.get("conversation_id") or (stream or {}).get("conversation_id") or None
         result["meta"] = {k: parsed[k] for k in ("status", "num_turns", "finished_reason") if parsed.get(k) is not None}
         result["usage"] = _usage(parsed.get("usage") or {},
                                   {"input_tokens": "input", "output_tokens": "output", "cache_read_tokens": "cache_read"})
         warnings = []
         denied = parsed.get("denied_actions") or []
-        if denied:
+        refused = (stream or {}).get("refused") or []
+        blocked = (stream or {}).get("blocked") or []
+        # Kept for _run_antigravity, which resumes a turn that such a refusal ended; _finalize drops them.
+        result["_refused"] = refused
+        result["_denied"] = [str(item.get("action") if isinstance(item, dict) else item) for item in denied]
+        if refused:
+            warnings.append(f"REFUSED: a headless agy run cannot ask for approval and refused {len(refused)} "
+                            "call(s): " + ", ".join(refused)[:400])
+        elif denied:
             warnings.append(f"{len(denied)} action(s) denied: " + str(denied)[:400])
+        if blocked:
+            warnings.append(f"BLOCKED: the bridge's permission rules denied {len(blocked)} call(s): "
+                            + ", ".join(blocked)[:400])
         reason = parsed.get("finished_reason")
         if reason and reason != "normal":
             warnings.append(f"finished_reason: {reason}")
@@ -779,6 +760,7 @@ def _parse_agy_output(res: dict[str, Any]) -> dict[str, Any]:
     notices = [line for line in res.get("stderr", "").splitlines()
                if line.lower().startswith(("jetski:", "[agy]", "warning:", "agy_error:"))][:3]
     result.setdefault("warnings", []).extend(notices)
+    result["_stderr"] = str(res.get("stderr") or "").strip()[-300:]
     return result
 
 
@@ -794,111 +776,9 @@ def _json_events(text):
     return events
 
 
-def _parse_opencode_output(res: dict[str, Any]) -> dict[str, Any]:
-    result = _process_result(res, "local")
-    events = _json_events(res.get("stdout", ""))
-    texts, errors = [], []
-    calls = 0
-    for event in events:
-        result["session_id"] = event.get("sessionID") or result.get("session_id")
-        kind = event.get("type")
-        if kind == "text":
-            texts.append(str((event.get("part") or {}).get("text", "")))
-        elif kind == "tool_use":
-            calls += 1
-        elif kind == "error":
-            error = event.get("error")
-            errors.append(str(error.get("message") or error.get("type")) if isinstance(error, dict) else str(error or event.get("message") or "opencode error"))
-    result["output"] = "".join(texts).strip() if events else res.get("stdout", "").strip()
-    result["meta"] = {"tool_calls": calls}
-    result["warnings"].extend([line[:400] for line in res.get("stderr", "").splitlines() if "auto-rejecting" in line.lower()][:5])
-    if not result["ok"] or (errors and not result["output"]):
-        _failure(result, "; ".join(errors) or res.get("stderr"), res, res.get("error"))
-    else:
-        result["warnings"].extend(_error_warnings(errors))
-    return result
-
-
 def _error_warnings(errors):
     return list(dict.fromkeys(str(message)[:300] for message in errors
                              if message and "is deprecated" not in str(message).lower()))[:5]
-
-
-def _ollama_chat_sync(
-    model: str,
-    prompt: str,
-    system: str,
-    temperature: float,
-    max_tokens: int,
-    timeout_seconds: int,
-    think: bool | None = None,
-) -> dict[str, Any]:
-    started = time.monotonic()
-    messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "options": {
-            "num_ctx": _default_context_length(),
-            "temperature": temperature,
-            "num_predict": max_tokens,
-        },
-    }
-    if model.lower().startswith("gpt-oss"):
-        payload["think"] = "low" if (think is None or think is False) else think
-    elif think is not None:
-        payload["think"] = think
-    else:
-        payload["think"] = False
-
-    req = urllib.request.Request(
-        f"{OLLAMA_API_ROOT}/api/chat",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=max(10, int(timeout_seconds))) as resp:
-            data = json.loads(resp.read().decode("utf-8") or "{}")
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "agent": "local",
-            "model": model,
-            "error": "OLLAMA_REQUEST_FAILED",
-            "detail": str(exc),
-            "duration_seconds": round(time.monotonic() - started, 3),
-        }
-
-    msg = data.get("message") or {}
-    content = str(msg.get("content") or "")
-    thinking = str(msg.get("thinking") or "")
-    done_reason = data.get("done_reason")
-    eval_count = data.get("eval_count")
-    eval_ns = data.get("eval_duration") or 0
-    tok_per_sec = round(eval_count / (eval_ns / 1e9), 1) if eval_count and eval_ns > 0 else None
-    empty_limit = (not content.strip()) and done_reason == "length"
-    res_obj: dict[str, Any] = {
-        "ok": not empty_limit,
-        "error": None,
-        "_started": True,
-        "usage": _usage(data, {"prompt_eval_count": "input", "eval_count": "output"}),
-        "agent": "local",
-        "model": data.get("model") or model,
-        "models_used": [data["model"]] if data.get("model") else [],
-        "output": content,
-        "meta": {
-            "tokens_per_sec": tok_per_sec,
-            "thinking_chars": len(thinking),
-            "done_reason": done_reason,
-        },
-        "duration_seconds": round(time.monotonic() - started, 3),
-    }
-    if empty_limit:
-        res_obj["error"] = "EMPTY_OUTPUT_TOKEN_LIMIT"
-        res_obj["detail"] = "Model exhausted max_tokens during thinking before producing content. Increase max_tokens."
-    return res_obj
 
 
 _CODEX_MCP_CACHE = None
@@ -935,8 +815,27 @@ def _codex_mcp_names():
     return names
 
 
+def _git_common_dir_outside(cwd):
+    """The shared git dir when `cwd` is in a linked worktree and that dir lies outside `cwd`, else None."""
+    try:
+        res = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-dir",
+                              "--git-common-dir"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=10)
+        lines = res.stdout.splitlines() if res.returncode == 0 else []
+        if len(lines) < 2 or not lines[0].strip() or not lines[1].strip():
+            return None
+        git_dir, common = Path(lines[0].strip()).resolve(), Path(lines[1].strip()).resolve()
+        base = Path(cwd).resolve()
+        if git_dir == common or common == base or base in common.parents:
+            return None  # a normal repository (its subfolders included): nothing extra to open
+        return str(common)
+    except Exception:
+        return None
+
+
 async def _run_codex(prompt, cwd="", model="", sandbox="read-only", reasoning_effort="",
-                     approve_for_me=False, timeout_seconds=300, mcp_servers="", team=False, team_worker=""):
+                     approve_for_me=False, timeout_seconds=300, mcp_servers="", team=False, team_worker="",
+                     output_paths=None, block_network=False):
     effort = reasoning_effort or _load_config().get("codex_default_effort", "medium")
     error = _validate_arguments(model=model, sandbox=sandbox, reasoning_effort=effort)
     if error:
@@ -953,7 +852,12 @@ async def _run_codex(prompt, cwd="", model="", sandbox="read-only", reasoning_ef
                "--skip-git-repo-check", "--ephemeral", "--color", "never", "-s", sandbox]
         keep = {name.strip() for name in mcp_servers.split(",") if name.strip()}
         all_servers = _load_config().get("codex_worker_mcp", "none") == "all"
-        for name in sorted(set(_codex_mcp_names()) | {"agent-bridge", "local-llm"}):
+        # Only override servers that config.toml actually defines. `-c mcp_servers.X.enabled=false`
+        # for an undefined X creates a table with no command and no url, and Codex then rejects the
+        # whole config with "invalid transport in `mcp_servers.X`" -- which broke every codex run
+        # for a server that was removed from the config. A server that is not in the config
+        # cannot be started or called, so skipping it costs no worker isolation.
+        for name in sorted(_codex_mcp_names()):
             if name in {"agent-bridge", "local-llm"} or (not all_servers and name not in keep):
                 cmd.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         flags = (("agents.enabled=true", "features.multi_agent_v2=true") if team else
@@ -966,6 +870,12 @@ async def _run_codex(prompt, cwd="", model="", sandbox="read-only", reasoning_ef
         for flag in _load_config().get("codex_extra_config", ["features.network_proxy=false"]):
             if isinstance(flag, str) and re.fullmatch(r"[A-Za-z0-9_.]+=[^\r\n]{1,200}", flag):
                 cmd.extend(["-c", flag])
+        if block_network and sandbox == "workspace-write":
+            cmd.extend(["-c", "sandbox_workspace_write.network_access=false"])
+        if sandbox == "workspace-write":
+            common_dir = _git_common_dir_outside(resolved_cwd)
+            if common_dir:
+                cmd.extend(["--add-dir", common_dir])
         cmd.extend(["-c", f'model_reasoning_effort="{effort}"', "-o", str(output_path)])
         if model:
             cmd.extend(["-m", model])
@@ -973,7 +883,7 @@ async def _run_codex(prompt, cwd="", model="", sandbox="read-only", reasoning_ef
             cmd.append("--approve-for-me")
         cmd.append("-")
         res = await _run_subprocess(cmd, resolved_cwd, _worker_prompt("codex", prompt, team, team_worker),
-                                    timeout_seconds, env_remove_prefixes=_strip_prefixes())
+                                    timeout_seconds, env_remove_prefixes=_strip_prefixes(), output_paths=output_paths)
         result = _process_result(res, "codex")
         result["meta"] = {"effort": effort}
         if team:
@@ -1015,7 +925,7 @@ async def _run_codex(prompt, cwd="", model="", sandbox="read-only", reasoning_ef
 
 async def _run_claude(prompt, cwd="", model="", permission_mode="read", effort="",
                       timeout_seconds=300, resume_session_id="", max_budget_usd=0,
-                      allowed_commands="", session_id=""):
+                      allowed_commands="", session_id="", output_paths=None):
     session = resume_session_id or session_id or str(uuid.uuid4())
     profile = _claude_profile_dir()
     base = {"ok": False, "agent": "claude", "session_id": session,
@@ -1024,10 +934,6 @@ async def _run_claude(prompt, cwd="", model="", permission_mode="read", effort="
                                 resume_session_id=resume_session_id, session_id=session)
     if error:
         return {**base, **error}
-    try:
-        command_prefixes = _validate_allowed_commands(allowed_commands)
-    except ValueError:
-        return {**base, "ok": False, "error": "INVALID_ARGUMENT", "detail": "Invalid field: allowed_commands"}
     if not profile and not _load_config().get("claude_allow_orchestrator_account", False):
         return {**base, "error": "WORKER_PROFILE_MISSING"}
     mode = {"plan": "read", "acceptEdits": "edit", "default": "manual", "": "read"}.get(permission_mode, permission_mode)
@@ -1043,16 +949,23 @@ async def _run_claude(prompt, cwd="", model="", permission_mode="read", effort="
     binary = _resolve_claude()
     if not binary:
         return {**base, "error": "BINARY_NOT_FOUND"}
+    # Web tools are on in every mode: a headless -p run denies any tool that is not pre-allowed, so
+    # WebSearch/WebFetch must be both offered (--tools) and allowed (--allowedTools).
+    web = [] if cfg.get("claude_web_tools", True) is False else ["WebSearch", "WebFetch"]
     tools = cfg.get("claude_tools", {"read": "Read,Grep,Glob,Bash", "write": "Read,Grep,Glob,Bash,Edit,Write"})
-    cmd = [binary, "-p", "--output-format", "json", "--permission-mode",
-           {"read": "dontAsk", "edit": "acceptEdits"}.get(mode, mode),
-           "--tools", tools.get("read" if mode == "read" else "write",
-                                "Read,Grep,Glob,Bash" if mode == "read" else "Read,Grep,Glob,Bash,Edit,Write")]
-    allowed_tools = ["Read", "Grep", "Glob"] if mode == "read" else []
-    for prefix in command_prefixes:
-        allowed_tools.extend([f"Bash({prefix})", f"Bash({prefix} *)"])
+    offered = tools.get("read" if mode == "read" else "write",
+                        "Read,Grep,Glob,Bash" if mode == "read" else "Read,Grep,Glob,Bash,Edit,Write")
+    offered = ",".join(dict.fromkeys([t for t in offered.split(",") if t.strip()] + web))
+    output_format = "json" if cfg.get("claude_output_format", "stream-json") == "json" else "stream-json"
+    cmd = [binary, "-p", "--output-format", output_format] + (["--verbose"] if output_format == "stream-json" else [])
+    cmd += ["--permission-mode", {"read": "dontAsk", "edit": "acceptEdits"}.get(mode, mode), "--tools", offered]
+    allowed_tools = (["Read", "Grep", "Glob"] if mode == "read" else []) + web
+    for prefix in allowed_commands.split(","):
+        if prefix.strip():
+            allowed_tools.extend([f"Bash({prefix.strip()})", f"Bash({prefix.strip()} *)"])
     if allowed_tools:
         cmd.extend(["--allowedTools", ",".join(allowed_tools)])
+    cmd.extend(["--disallowedTools", ",".join(CLAUDE_DENY_RULES)])
     cmd.extend(["--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}}),
                 "--setting-sources", str(cfg.get("claude_setting_sources", "user")),
                 "--append-system-prompt", DELEGATION_GUARD_HEADER,
@@ -1066,7 +979,7 @@ async def _run_claude(prompt, cwd="", model="", permission_mode="read", effort="
         cmd.extend(["--max-budget-usd", str(budget)])
     extra, remove = _claude_worker_env()
     res = await _run_subprocess(cmd, resolved_cwd, prompt, timeout_seconds,
-                                env_extra=extra, env_remove_prefixes=remove)
+                                env_extra=extra, env_remove_prefixes=remove, output_paths=output_paths)
     result = _parse_claude_output(res)
     result["session_id"] = result.get("session_id") or session
     if _same_claude_account():
@@ -1089,16 +1002,16 @@ def _budget_readers():
     env = _child_env(None, _strip_prefixes())
     agy = _resolve_agy()
     if agy:
-        readers["antigravity"] = lambda: budget.read_antigravity([agy], env)
+        readers["antigravity"] = lambda: budget.read_antigravity([agy], env, kill=_kill_tree_sync)
     codex = _resolve_codex_cmd()
     if codex:
         readers["codex"] = lambda: budget.read_codex(codex, env, kill=_kill_tree_sync)
     claude = _resolve_claude()
-    if claude and _claude_profile_dir():  # never read the orchestrator's own account
+    if claude and _claude_profile_dir() and not _same_claude_account():  # never read the orchestrator's own account
         extra, remove = _claude_worker_env()
         claude_env = _child_env(extra, remove)
         cwd = str(_data_dir())
-        readers["claude"] = lambda: budget.read_claude([claude], claude_env, cwd)
+        readers["claude"] = lambda: budget.read_claude([claude], claude_env, cwd, kill=_kill_tree_sync)
     return readers
 
 
@@ -1113,8 +1026,10 @@ def _budget_state():
         return {}
 
 
-def _budget_report(state=None, own=None):
-    return budget.build_report(_budget_state() if state is None else state, own, time.time(), _load_config())
+def _budget_report(state=None, own=None, agy_models=None):
+    """agy_models: the model ids agy accepts; the Antigravity pick names none of the others."""
+    return budget.build_report(_budget_state() if state is None else state, own, time.time(), _load_config(),
+                               agy_models)
 
 
 def _schedule_budget_refresh(agent):
@@ -1136,6 +1051,76 @@ def _schedule_budget_refresh(agent):
         task.add_done_callback(_BUDGET_TASKS.discard)
     except Exception:
         pass
+
+
+_STALE_TASK = None
+FAILED_READ_BACKOFF = 600  # seconds before plan_dispatch/run_dispatch/bridge_status retry a failed read
+STALE_REFRESH_BOUND = 25  # seconds; plan_dispatch/run_dispatch never wait longer than this for readers
+STALE_NOTE = ("levels older than 15 minutes; refreshing in the background, "
+              "plan_dispatch refreshes before routing")
+
+
+def _stale_departments():
+    """Readable departments whose stored snapshot is missing or older than budget.STALE_SECONDS."""
+    try:
+        readers = _budget_readers()
+    except Exception:
+        return []
+    fresh = _budget_state()
+    now = time.time()
+    try:
+        raw = budget._load_raw(_budget_paths()[0])
+    except Exception:
+        raw = {}
+
+    def backed_off(name):  # a failed read is not retried for FAILED_READ_BACKOFF seconds
+        entry = raw.get(name)
+        checked = budget._num(entry.get("checked_at")) if isinstance(entry, dict) else None
+        return bool(isinstance(entry, dict) and entry.get("error") and checked is not None
+                    and 0 <= now - checked < FAILED_READ_BACKOFF)
+    return [name for name in BUDGET_DEPARTMENTS
+            if name in readers and name not in fresh and not backed_off(name)]
+
+
+async def _refresh_stale_budget(bound=None):
+    """Re-read stale or missing departments (cache rules unchanged), waiting at most `bound` seconds.
+    A failed or hung reader leaves that department unknown; never raises."""
+    try:
+        stale = _stale_departments()
+        if not stale:
+            return
+        state_path, history_path = _budget_paths()
+        await asyncio.wait_for(
+            asyncio.to_thread(budget.refresh, _budget_readers(), state_path, history_path, time.time(),
+                              force=False, only=stale),
+            timeout=STALE_REFRESH_BOUND if bound is None else bound)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+            raise
+
+
+def _schedule_stale_refresh(stale, force=False):
+    """One fire-and-forget refresh of the stale departments; skipped while one is already running."""
+    try:
+        global _STALE_TASK
+        if not stale or (_STALE_TASK is not None and not _STALE_TASK.done()):
+            return False
+        loop = asyncio.get_running_loop()
+
+        async def run():
+            try:
+                state_path, history_path = _budget_paths()
+                await asyncio.to_thread(budget.refresh, _budget_readers(), state_path, history_path,
+                                        time.time(), force=force, only=list(stale))
+            except Exception:
+                pass
+        task = loop.create_task(run())
+        _STALE_TASK = task
+        _BUDGET_TASKS.add(task)
+        task.add_done_callback(_BUDGET_TASKS.discard)
+        return True
+    except Exception:
+        return False
 
 
 def _budget_when(until):
@@ -1180,18 +1165,323 @@ def _budget_check(prepared, report):
     return None, None
 
 
-def _antigravity_model(model):
+def _antigravity_model(model, available=None):
+    """available: model ids agy accepts; a configured model it does not offer is skipped."""
     if model:
         return model
     cooldowns = _load_cooldowns()
     models = _load_config().get("antigravity_models", [])
     if isinstance(models, list):
-        return next((str(m) for m in models if m and f"antigravity:{m}" not in cooldowns), "")
+        return next((str(m) for m in models if m and f"antigravity:{m}" not in cooldowns
+                     and (not available or str(m) in available)), "")
     return ""
 
 
+AGY_MODELS_TTL_SECONDS = 3600
+_AGY_MODELS = {"at": 0.0, "failed_at": 0.0, "ids": None, "labels": {}}
+
+
+def _parse_agy_models(text):
+    """`agy models` prints a header line, then "<id>\\t<label>" per model."""
+    ids, labels = [], {}
+    for line in (text or "").splitlines():
+        parts = [part.strip() for part in line.split("\t")]
+        if len(parts) >= 2 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}", parts[0]):
+            ids.append(parts[0])
+            labels[parts[1].lower()] = parts[0]
+    return ids, labels
+
+
+def _agy_models(refresh=False):
+    """-> the model ids the installed agy accepts, or None when unknown.
+    Cached an hour in memory and in data/agy_models.json (keyed to the binary, so an update re-reads it);
+    after a failed read the last known list, if any, is used for five minutes."""
+    now = time.time()
+    memo = _AGY_MODELS
+    if not refresh and ((memo["ids"] and now - memo["at"] < AGY_MODELS_TTL_SECONDS)
+                        or now - memo["failed_at"] < 300):
+        return memo["ids"]
+    binary = _resolve_agy()
+    if not binary:
+        return memo["ids"]
+    try:
+        key = f"{binary}|{Path(binary).stat().st_mtime_ns}"
+    except OSError:
+        key = binary
+    path = _data_dir() / "agy_models.json"
+    if not refresh:
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            if stored.get("key") == key and now - float(stored["at"]) < AGY_MODELS_TTL_SECONDS and stored.get("ids"):
+                memo.update(at=float(stored["at"]), ids=[str(m) for m in stored["ids"]],
+                            labels=dict(stored.get("labels") or {}))
+                return memo["ids"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    try:
+        res = subprocess.run([binary, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30,
+                             creationflags=subprocess_create_no_window(), env=_child_env(None, _strip_prefixes()))
+        ids, labels = _parse_agy_models(res.stdout) if res.returncode == 0 else ([], {})
+    except Exception:
+        ids, labels = [], {}
+    if not ids:
+        memo["failed_at"] = now
+        return memo["ids"]
+    memo.update(at=now, failed_at=0.0, ids=ids, labels=labels)
+    try:
+        _atomic_json(path, {"key": key, "at": now, "ids": ids, "labels": labels})
+    except Exception:
+        pass
+    return ids
+
+
+def _agy_model_id(model):
+    """Accept a model's id in any case or its label ("Gemini 4 Neon (High)"); -> the id agy expects."""
+    text = str(model or "").strip()
+    ids = _AGY_MODELS["ids"] or []
+    if not text or text in ids:
+        return text
+    lowered = text.lower()
+    return next((known for known in ids if known.lower() == lowered), _AGY_MODELS["labels"].get(lowered, text))
+
+
+async def _load_agy_models(agent, params):
+    """Read the model list off the event loop before _prepare uses it; refresh once for an unknown model."""
+    if str(agent or "").strip().lower() not in ("antigravity", "agy", "gemini"):
+        return
+    try:
+        ids = await asyncio.to_thread(_agy_models)
+        model = _agy_model_id(params.get("model") if isinstance(params, dict) else "")
+        if ids and model and model not in ids:
+            await asyncio.to_thread(_agy_models, True)
+    except Exception:
+        pass
+
+
+def _drive_roots():
+    if os.name != "nt":
+        return ["/"]
+    try:
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+    except Exception:
+        mask = 0
+    return [f"{chr(65 + index)}:/" for index in range(26) if mask >> index & 1] or ["C:/"]
+
+
+AGY_PRIVATE = (".claude*", ".codex", ".gemini", ".ssh", ".aws", ".azure", ".kube", ".docker", ".gnupg",
+               ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".config/gh")
+
+
+def _agy_private_paths():
+    """Credential stores and other agents' data that Antigravity may neither read nor write."""
+    home = Path.home()
+    paths = []
+    for pattern in AGY_PRIVATE:
+        try:
+            paths.extend(sorted(home.glob(pattern)) if "*" in pattern else [home / pattern])
+        except OSError:
+            pass
+    if os.environ.get("APPDATA"):
+        paths.append(Path(os.environ["APPDATA"]) / "Claude")
+    extra = _load_config().get("antigravity_private_paths") or []
+    if isinstance(extra, list):
+        paths.extend(Path(str(item)).expanduser() for item in extra if item)
+    found = []
+    for path in paths:
+        try:
+            if path.exists():
+                found.append(path.as_posix())
+        except OSError:
+            pass
+    return list(dict.fromkeys(found))
+
+
+def _agy_read_denies(private):
+    """Read-deny paths: `private`, except that ~/.gemini is replaced by its entries and
+    ~/.gemini/antigravity-cli by its entries other than brain, where agy spills large tool outputs and
+    reads them back. If either folder cannot be listed, all of ~/.gemini stays denied."""
+    gemini = (Path.home() / ".gemini").as_posix()
+    if gemini not in private:
+        return list(private)
+    try:
+        inner = Path(gemini)
+        entries = []
+        for child in sorted(inner.iterdir()):
+            if child.name == "antigravity-cli":
+                entries.extend(sub.as_posix() for sub in sorted(child.iterdir()) if sub.name != "brain")
+            else:
+                entries.append(child.as_posix())
+    except OSError:
+        return list(private)
+    return [path for path in private if path != gemini] + entries
+
+
+def _agy_settings():
+    """Permission rules for a headless agy run, which ends its turn at the first call that needs approval.
+    Reads are allowed on every drive (writes stay where the mode puts them: nowhere in plan, the working
+    folder in accept-edits); commands and MCP tools are denied by rule, which agy reports to the model
+    without ending the turn; private folders and a workspace .env stay closed."""
+    private = _agy_private_paths()
+    web = str(_load_config().get("antigravity_web_fetch_server", "web-fetch") or "")
+    deny = ["command(*)", "mcp(agent-bridge/*)", "mcp(local-llm/*)", "read_file(.env)"]
+    # A blanket mcp(*) deny would also block the web-fetch server (agy's search_web cannot open pages),
+    # so every other configured server is denied by name instead.
+    others = [name for name in _agy_mcp_servers() if name != web]
+    deny += [f"mcp({name}/*)" for name in others] if web else ["mcp(*)"]
+    deny += [f"read_file({path})" for path in _agy_read_denies(private)]
+    deny += [f"write_file({path})" for path in private]
+    allow = [f"read_file({root})" for root in _drive_roots()] + ([f"mcp({web}/*)"] if web else [])
+    return {"permissions": {"allow": allow, "deny": list(dict.fromkeys(deny))}}
+
+
+_AGY_MCP_CACHE = [0.0, None]
+
+
+def _agy_mcp_servers():
+    """Names of the MCP servers agy has configured (cached 5 minutes). On failure, fall back to a deny-all
+    marker so the caller cannot accidentally open every server."""
+    now = time.time()
+    if _AGY_MCP_CACHE[1] is not None and now - _AGY_MCP_CACHE[0] < 300:
+        return _AGY_MCP_CACHE[1]
+    names = None
+    binary = _resolve_agy()
+    if binary:
+        try:
+            res = subprocess.run([binary, "mcp", "list"], stdin=subprocess.DEVNULL, capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=20)
+            if res.returncode == 0:
+                lines = [line.split() for line in res.stdout.splitlines()[1:] if line.strip()]
+                names = [parts[0] for parts in lines if parts]
+        except (OSError, subprocess.SubprocessError):
+            names = None
+    if names is None:
+        return ["*"]  # unknown: deny mcp(*/*) style below keeps everything closed except the web server
+    _AGY_MCP_CACHE[:] = [now, names]
+    return names
+
+
+def _serena_root(cwd):
+    """Where serena's --project-from-cwd keeps .serena: the nearest folder with .git or .serena/project.yml."""
+    try:
+        current = Path(cwd).resolve()
+        for folder in (current, *current.parents):
+            if (folder / ".serena" / "project.yml").is_file() or (folder / ".git").exists():
+                return folder
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _serena_holders(folder):
+    live = []
+    for path in folder.glob("*.holder"):
+        try:
+            pid = int(path.read_text(encoding="utf-8").strip() or 0)
+        except (OSError, ValueError):
+            pid = 0
+        if _pid_alive(pid):
+            live.append(path)
+        else:
+            path.unlink(missing_ok=True)  # left by a crashed bridge
+    return live
+
+
+def _serena_claim(cwd, run_id):
+    """Before an agy run: note whether .serena already exists where serena would create it.
+    Marker files under data/serena let overlapping runs, also from other bridge processes, agree."""
+    try:
+        root = _serena_root(cwd)
+        if root is None:
+            return None
+        folder = _data_dir() / "serena" / hashlib.sha256(_normal_path(root).encode("utf-8")).hexdigest()[:16]
+        folder.mkdir(parents=True, exist_ok=True)
+        if not _serena_holders(folder) and not (root / ".serena").exists():
+            (folder / "created").write_text(str(root), encoding="utf-8")
+        holder = folder / f"{run_id}.holder"
+        holder.write_text(str(os.getpid()), encoding="utf-8")
+        return {"root": root, "folder": folder, "holder": holder}
+    except Exception:
+        return None
+
+
+async def _serena_release(claim):
+    """After the run: remove .serena when the bridge's runs created it and no other run there is still going."""
+    if not claim:
+        return None
+    target = claim["root"] / ".serena"
+    try:
+        claim["holder"].unlink(missing_ok=True)
+        if _serena_holders(claim["folder"]) or not (claim["folder"] / "created").exists():
+            return None
+
+        def writable(func, path, _info):
+            os.chmod(path, 0o666)
+            func(path)
+        for _ in range(8):
+            if not target.exists():
+                break
+            try:
+                shutil.rmtree(target, onerror=writable)
+            except OSError:
+                await asyncio.sleep(0.25)  # serena or a language server may still hold a file
+        if target.exists():
+            return f"SERENA_LEFTOVER: could not remove {target}; the next run there retries"
+        (claim["folder"] / "created").unlink(missing_ok=True)
+        return None
+    except Exception as exc:
+        return f"SERENA_LEFTOVER: cleanup of {target} failed: {type(exc).__name__}: {exc}"
+
+
+def _merge_agy(first, second):
+    """Join a cut-short run and its resumed turn into one result."""
+    merged = dict(second)
+    usage = dict(first.get("usage") or {})
+    for key, value in (second.get("usage") or {}).items():
+        usage[key] = usage.get(key, 0) + value
+    merged["usage"] = usage
+    merged["warnings"] = list(dict.fromkeys((first.get("warnings") or []) + (second.get("warnings") or [])))
+    merged["duration_seconds"] = round(first.get("duration_seconds", 0) + second.get("duration_seconds", 0), 3)
+    merged["meta"] = {**(second.get("meta") or {}), "resumed": (first.get("meta") or {}).get("resumed", 0) + 1}
+    for key in ("_refused", "_denied"):
+        merged[key] = list(dict.fromkeys((first.get(key) or []) + (second.get(key) or [])))
+    return merged
+
+
+AGY_STOP_RESUME_NOTE = ("Your previous turn stopped before its final answer. Finish the task and give the final "
+                        "answer in the requested format.")
+AGY_STOP_WARNING = "RESUMED: agy stopped without a result event; resumed once"
+
+
+def _agy_stopped(result):
+    """True when agy exited without a result event: no timeout, no cancel, a conversation to resume."""
+    return bool(result.get("_no_result") and result.get("session_id") and not result.get("ok")
+                and result.get("error") == "WORKER_ERROR")
+
+
+def _agy_resume_skipped(result, time_left):
+    """Why a run that stopped without a result event is not resumed; empty when no resume was due."""
+    if not (result.get("_no_result") and result.get("session_id") and not result.get("ok")):
+        return ""
+    if result.get("error") != "WORKER_ERROR":
+        return f"RESUME_SKIPPED: agy stopped without a result event; not resumed because of {result.get('error')}"
+    if time_left < 30:
+        return (f"RESUME_SKIPPED: agy stopped without a result event; not resumed because only "
+                f"{max(0, int(time_left))}s of the job's time were left")
+    return ""
+
+
+def _agy_resume_message(calls, mode):
+    finish = ("end your turn with a short summary of what you changed" if mode == "accept-edits"
+              else "end your turn with the complete answer as your final message")
+    return (f"Your last turn ended before you answered, because this run cannot approve these calls: "
+            f"{', '.join(calls)[:800]}. Do not retry them or work around them. Finish the task with what you "
+            f"already have and what you can still read, and {finish}.")
+
+
 async def _run_antigravity(prompt, cwd="", model="", mode="plan", effort="",
-                           timeout_seconds=300, resume_session_id="", team=False, team_worker=""):
+                           timeout_seconds=300, resume_session_id="", team=False, team_worker="",
+                           output_paths=None):
     model = _antigravity_model(model)
     error = _validate_arguments(model=model, mode=mode, effort=effort, resume_session_id=resume_session_id)
     if error:
@@ -1202,18 +1492,81 @@ async def _run_antigravity(prompt, cwd="", model="", mode="plan", effort="",
     binary = _resolve_agy()
     if not binary:
         return {"ok": False, "error": "BINARY_NOT_FOUND"}
-    cmd = [binary, "--mode", mode, "--output-format", "json",
-           "--print-timeout", f"{max(10, int(timeout_seconds))}s", "--add-dir", resolved_cwd,
-           "--settings", json.dumps({"permissions": {"deny": ["mcp(agent-bridge/*)", "mcp(local-llm/*)"]}})]
+    base = [binary, "--mode", mode, "--output-format", "stream-json", "--add-dir", resolved_cwd,
+            "--settings", json.dumps(_agy_settings(), ensure_ascii=False)]
     if model:
-        cmd.extend(["--model", model])
+        base.extend(["--model", model])
     if effort:
-        cmd.extend(["--effort", effort])
-    if resume_session_id:
-        cmd.extend(["--conversation", resume_session_id])
-    res = await _run_subprocess(cmd, resolved_cwd, _worker_prompt("antigravity", prompt, team, team_worker),
-                                timeout_seconds + 15, env_remove_prefixes=_strip_prefixes())
-    return _parse_agy_output(res)
+        base.extend(["--effort", effort])
+    try:
+        resumes = max(0, int(_load_config().get("antigravity_resume_on_refusal", 1)))
+    except (TypeError, ValueError):
+        resumes = 1
+    started = time.monotonic()
+    claim = _serena_claim(resolved_cwd, uuid.uuid4().hex)
+    result, cleanup = None, None
+    stop_resumes, stopped_once = 1, False
+    try:
+        text, conversation = _worker_prompt("antigravity", prompt, team, team_worker, mode), resume_session_id
+        while True:
+            left = timeout_seconds - (time.monotonic() - started)
+            cmd = base + ["--print-timeout", f"{max(10, int(left))}s"]
+            if conversation:
+                cmd.extend(["--conversation", conversation])
+            current = _parse_agy_output(await _run_subprocess(cmd, resolved_cwd, text, max(10, left) + 15,
+                                                              env_remove_prefixes=_strip_prefixes(),
+                                                              output_paths=output_paths))
+            if stopped_once:
+                # The resumed run's result is the job's result; the first run's streamed text is not.
+                result = dict(result, warnings=[w for w in result.get("warnings") or []
+                                                if not str(w).startswith("PARTIAL_OUTPUT")])
+            result = current if result is None else _merge_agy(result, current)
+            if stopped_once:
+                stopped_once = False
+                result.setdefault("warnings", []).append(AGY_STOP_WARNING)
+                # A resumed turn that exits with no answer and no refused call stopped again too.
+                silent = current.get("ok") and not str(current.get("output") or "").strip() \
+                    and not (current.get("_refused") or current.get("_denied"))
+                if _agy_stopped(current) or silent:
+                    how = "stopped again" if _agy_stopped(current) else "ended the resumed turn with no answer"
+                    result.update(ok=False, error="WORKER_ERROR", detail=(
+                        f"agy stopped without a result event, and {how} after the bridge resumed "
+                        f"conversation {conversation} once; last detail: "
+                        f"{str(current.get('detail') or current.get('_stderr') or '')[:300]}"))
+            # agy exited mid-turn without a result event: resume the same conversation once.
+            elif _agy_stopped(current) and stop_resumes > 0 \
+                    and timeout_seconds - (time.monotonic() - started) >= 30:
+                stop_resumes -= 1
+                stopped_once = True
+                conversation, text = current["session_id"], AGY_STOP_RESUME_NOTE
+                continue
+            elif stop_resumes > 0 and (skipped := _agy_resume_skipped(
+                    current, timeout_seconds - (time.monotonic() - started))):
+                result.setdefault("warnings", []).append(skipped)
+            # A call that needed approval ended the turn with no answer; ask once more in the same conversation.
+            calls = current.get("_refused") or current.get("_denied")
+            cut_short = current.get("ok") and not str(current.get("output") or "").strip() and calls
+            if not cut_short or resumes <= 0 or not current.get("session_id") \
+                    or timeout_seconds - (time.monotonic() - started) < 30:
+                break
+            resumes -= 1
+            conversation, text = current["session_id"], _agy_resume_message(calls, mode)
+    finally:
+        cleanup = await _serena_release(claim)
+    if cleanup:
+        result.setdefault("warnings", []).append(cleanup)
+    if result.get("ok") and not str(result.get("output") or "").strip():
+        calls = result.get("_refused") or result.get("_denied")
+        resumed = (result.get("meta") or {}).get("resumed", 0)
+        if calls:
+            result.update(ok=False, error="PERMISSION_DENIED", detail=(
+                "agy ended the turn without an answer because a headless run cannot approve: "
+                + ", ".join(calls)[:600] + (f" (also after {resumed} resumed turn(s))" if resumed else "")
+                + ". Ask for work that needs no such call, or give it to another department."))
+        else:
+            result["detail"] = ("agy reported success but its final message was empty"
+                                + (f"; stderr: {result['_stderr']}" if result.get("_stderr") else ""))
+    return result
 
 
 def _agy_quota():
@@ -1244,15 +1597,7 @@ def _agy_quota():
 
 
 def _data_dir():
-    env_val = os.environ.get("AGENT_BRIDGE_DATA_DIR", "").strip()
-    cfg_val = _load_config().get("data_dir")
-    raw = env_val or (cfg_val.strip() if isinstance(cfg_val, str) else "")
-    if raw:
-        path = Path(os.path.expandvars(os.path.expanduser(raw)))
-        if not path.is_absolute():
-            path = PROJECT_DIR / path
-    else:
-        path = PROJECT_DIR / "data"
+    path = Path(os.environ.get("AGENT_BRIDGE_DATA_DIR") or _load_config().get("data_dir") or PROJECT_DIR / "data")
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -1287,50 +1632,6 @@ def _permission_retry(operation):
 
 def _read_state(path):
     return _permission_retry(lambda: path.read_text(encoding="utf-8"))
-
-
-@contextmanager
-def _file_lock(path, deadline, name):
-    """Hold a persistent lock file by handle; only the OS releases ownership."""
-    handle = path.open("a+b")
-    try:
-        if os.name == "nt":
-            import msvcrt
-            # locking() locks a byte range, including bytes beyond EOF.
-            def acquire():
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            def release():
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            def acquire():
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            def release():
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        while True:
-            try:
-                acquire()
-                break
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"state file busy: {name}")
-                time.sleep(0.01)
-        try:
-            yield
-        finally:
-            try:
-                release()
-            except Exception:
-                pass
-    finally:
-        try:
-            handle.close()
-        except Exception:
-            pass
 
 
 @contextmanager
@@ -1380,104 +1681,15 @@ def _cooldown_refusal(prepared):
     return None
 
 
-async def _run_local(prompt, cwd="", model="", mode="fast", system="", temperature=0.2,
-                     max_tokens=4096, think=None, timeout_seconds=300):
-    error = _validate_arguments(model=model, mode=mode)
-    if error:
-        return error
-    mode = (mode or "fast").strip().lower()
-    if mode not in DEFAULT_ALLOWED_MODES["local"]:
-        return {"ok": False, "error": "INVALID_MODE", "allowed": DEFAULT_ALLOWED_MODES["local"]}
-    chosen = model or (_load_config().get("default_local_workspace_model") if mode != "fast" else "") or _default_local_model()
-    rules = _local_worker_rules() if mode != "fast" else ""
-    worker_prompt = f"{DELEGATION_GUARD_HEADER}\n\n" + (f"{rules}\n\n" if rules else "") + prompt
-    if mode != "fast" and len(worker_prompt) > 24000:
-        return {"ok": False, "error": "PROMPT_TOO_LONG",
-                "detail": "put the material in a file inside cwd and name the file in the prompt"}
-    async with _gpu_lock():
-        ensured = await asyncio.to_thread(_ensure_ollama)
-        if not ensured.get("ok", True):
-            return {"ok": False, "error": "OLLAMA_UNAVAILABLE", "detail": str(ensured.get("error") or ensured.get("detail") or "")}
-        if mode == "fast":
-            request = asyncio.create_task(asyncio.to_thread(
-                _ollama_chat_sync, chosen, prompt, system or DELEGATION_GUARD_HEADER,
-                temperature, max_tokens, timeout_seconds, think))
-            cancelled = False
-            while True:
-                try:
-                    result = await asyncio.shield(request)
-                    break
-                except asyncio.CancelledError:
-                    cancelled = True
-                except Exception:
-                    if cancelled:
-                        raise asyncio.CancelledError from None
-                    raise
-            if cancelled:
-                raise asyncio.CancelledError
-            return result
-        resolved_cwd, error = _validate_cwd(cwd)
-        if error:
-            return error
-        binary = _resolve_opencode()
-        if not binary:
-            return {"ok": False, "error": "OPENCODE_NOT_FOUND"}
-        write = mode == "workspace-write"
-        effect = "allow" if write else "deny"
-        profile = _data_dir() / "local-profile"
-        for name in ("data", "state", "cache", "config", "home", "tmp", "appdata", "localappdata"):
-            (profile / name).mkdir(parents=True, exist_ok=True)
-        extra = {"XDG_DATA_HOME": str(profile / "data"), "XDG_STATE_HOME": str(profile / "state"),
-                 "XDG_CACHE_HOME": str(profile / "cache"), "XDG_CONFIG_HOME": str(profile / "config"),
-                 "HOME": str(profile / "home"), "USERPROFILE": str(profile / "home"),
-                 "APPDATA": str(profile / "appdata"), "LOCALAPPDATA": str(profile / "localappdata"),
-                 "TMP": str(profile / "tmp"), "TEMP": str(profile / "tmp"),
-                 "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1"}
-        home = extra["HOME"]
-        if len(home) >= 2 and home[1] == ":":
-            extra.update(HOMEDRIVE=home[:2], HOMEPATH=home[2:])
-        if _is_opencode_v2(binary):
-            config = {
-                "$schema": "https://opencode.ai/config.json", "model": f"ollama/{chosen}", "default_agent": "bridgeworker",
-                "providers": {"ollama": {"settings": {"baseURL": f"{OLLAMA_API_ROOT}/v1"},
-                                           "models": {chosen: {"limit": {"context": _default_context_length(), "output": max_tokens}}}}},
-                "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
-                             {"action": "provider.use", "resource": "ollama", "effect": "allow"}],
-                "websearch": False,
-                "agents": {"bridgeworker": {"mode": "primary", "model": f"ollama/{chosen}", "steps": 24,
-                    "permissions": [{"action": action, "resource": "*", "effect": value}
-                                    for action, value in (("subagent", "deny"), ("edit", effect), ("shell", effect),
-                                                          ("external_directory", "deny"))]}}}
-            cmd = [binary, "run", "--standalone", "--agent", "bridgeworker", "--model", f"ollama/{chosen}",
-                   "--format", "json", worker_prompt]
-        else:
-            config = {"provider": {"ollama-local": {"npm": "@ai-sdk/openai-compatible",
-                "name": "Ollama Local", "options": {"baseURL": f"{OLLAMA_API_ROOT}/v1"},
-                "models": {chosen: {"name": chosen, "tool_call": True,
-                                    "limit": {"context": _default_context_length(), "output": max_tokens}}}}},
-                "model": f"ollama-local/{chosen}",
-                "permission": {"*": "allow", "edit": effect, "bash": effect, "shell": effect,
-                               "task": "deny", "external_directory": "deny"}}
-            cmd = [binary, "run", "--pure", "--dir", resolved_cwd, "--format", "json",
-                   "--model", f"ollama-local/{chosen}", worker_prompt]
-            extra["OPENCODE_DISABLE_LSP_DOWNLOAD"] = "true"
-        extra["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
-        res = await _run_subprocess(cmd, resolved_cwd, "", timeout_seconds, env_extra=extra,
-                                    env_remove_prefixes=(*_strip_prefixes(), "OPENCODE_"))
-        return _parse_opencode_output(res)
-
-
 TASK_KEYS = {
     "agent", "prompt", "prompt_file", "id", "cwd", "model", "mode", "permission_mode",
-    "sandbox", "effort", "reasoning_effort", "timeout_seconds", "approve_for_me", "system",
-    "temperature", "max_tokens", "think", "resume_session_id", "max_budget_usd",
+    "sandbox", "effort", "reasoning_effort", "timeout_seconds", "approve_for_me",
+    "resume_session_id", "max_budget_usd",
     "allowed_commands", "mcp_servers", "team",
 }
 
 
 def _write_capable(agent, mode):
-    if agent == "local":
-        return mode == "workspace-write"
     return mode != {"codex": "read-only", "claude": "read", "antigravity": "plan"}.get(agent)
 
 
@@ -1485,77 +1697,9 @@ class _PreparedCall(dict):
     """Validated call, reusable by a background runner without rereading prompt_file."""
 
 
-def _is_within_root(file_path: Path, root_dir: Path) -> bool:
-    try:
-        norm_file = os.path.normcase(str(file_path))
-        norm_root = os.path.normcase(str(root_dir))
-        return norm_file != norm_root and os.path.commonpath([norm_file, norm_root]) == norm_root
-    except ValueError:
-        return False
-
-
-def _usable_prompt_root(raw_dir: Any) -> Path | None:
-    if not isinstance(raw_dir, str) or not raw_dir.strip():
-        return None
-    expanded = Path(os.path.expandvars(os.path.expanduser(raw_dir.strip())))
-    root = expanded.resolve(strict=False)
-    norm_root = os.path.normcase(str(root))
-    anchor = Path(root.anchor).resolve(strict=False) if root.anchor else root
-    if root == root.parent or norm_root == os.path.normcase(str(anchor)):
-        return None
-    home = Path.home().resolve(strict=False)
-    norm_home = os.path.normcase(str(home))
-    if norm_root == norm_home or _is_within_root(home, root):
-        return None
-    return root
-
-
-def _read_prompt_file(prompt_file: Any, cwd: str = "") -> str:
-    path = Path(prompt_file)
-    if not path.is_absolute():
-        raise ValueError("prompt_file must be an absolute file of at most 200000 bytes")
-    resolved = path.resolve(strict=False)
-    allowed_roots: list[Path] = []
-    cwd_root = _usable_prompt_root(cwd)
-    if cwd_root is not None:
-        allowed_roots.append(cwd_root)
-    temp_dir = tempfile.gettempdir()
-    if temp_dir:
-        allowed_roots.append((Path(temp_dir) / "agent-bridge").resolve(strict=False))
-    cfg_roots = _load_config().get("prompt_file_roots") or []
-    if isinstance(cfg_roots, list):
-        for entry in cfg_roots:
-            cfg_root = _usable_prompt_root(entry)
-            if cfg_root is not None:
-                allowed_roots.append(cfg_root)
-    if not any(_is_within_root(resolved, root) for root in allowed_roots):
-        raise ValueError("prompt_file is outside the allowed folders")
-    for candidate in (path, resolved):
-        if any(part.lower().startswith(FORBIDDEN_PROMPT_PREFIXES) for part in candidate.parts):
-            raise ValueError("prompt_file is outside the allowed folders")
-        name_low = candidate.name.lower()
-        if (
-            name_low in FORBIDDEN_PROMPT_NAMES
-            or name_low.startswith(".env")
-            or name_low.endswith(".env")
-        ):
-            raise ValueError("prompt_file is outside the allowed folders")
-    if not resolved.is_file() or resolved.stat().st_size > 200000:
-        raise ValueError("prompt_file must be an absolute file of at most 200000 bytes")
-    raw_bytes = resolved.read_bytes()
-    if len(raw_bytes) > 200000:
-        raise ValueError("prompt_file exceeds 200000 bytes")
-    try:
-        return raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("prompt_file must be valid UTF-8") from exc
-
-
-def _prepare(agent, prompt, params, *, delegation_id=None):
+def _prepare(agent, prompt, params, *, delegation_id=None, guard=True):
     agent = str(agent or "").strip().lower()
-    original_agent = agent
-    agent = {"agy": "antigravity", "gemini": "antigravity", "ollama": "local",
-             "opencode": "local"}.get(agent, agent)
+    agent = {"agy": "antigravity", "gemini": "antigravity"}.get(agent, agent)
     prepared = _PreparedCall({
         "id": delegation_id or uuid.uuid4().hex[:10], "agent": agent,
         "model": str(params.get("model") or ""), "mode": "", "prompt": str(prompt or ""),
@@ -1563,19 +1707,30 @@ def _prepare(agent, prompt, params, *, delegation_id=None):
     })
     def fail(error, detail="", **extra):
         return {**prepared, "ok": False, "error": error, "detail": detail, **extra}
+    if agent not in DEFAULT_ALLOWED_MODES:
+        return fail("UNKNOWN_AGENT")
     team = params.get("team", False)
     if not isinstance(team, bool):
         return fail("INVALID_ARGUMENT", "team must be a boolean")
     if team and agent not in TEAM_DEFAULTS:
         return fail("INVALID_ARGUMENT", "team mode exists only for codex and antigravity")
     prepared["team"] = team
-    report = _budget_report() if agent in BUDGET_DEPARTMENTS else None
+    # The ids agy accepts (None when unknown); _load_agy_models has already read them off the event loop.
+    available = _agy_models() if agent == "antigravity" else None
+    report = _budget_report(agy_models=available) if agent in BUDGET_DEPARTMENTS else None
+    if agent in BUDGET_DEPARTMENTS:
+        try:  # a blocked level whose reset time has passed is stale: re-read it in the background
+            raw = budget._load_raw(_budget_paths()[0]).get(agent)
+            if isinstance(raw, dict) and raw.get("ok") and budget.expired_blocked(raw, time.time()):
+                _schedule_stale_refresh([agent], force=True)
+        except Exception:
+            pass
     pick = _antigravity_pick(report) if agent == "antigravity" else None
     if team:
-        prepared["team_worker"] = _team_models(agent, _load_config())["worker"]
+        prepared["team_worker"] = _team_models(agent, _load_config(), available)["worker"]
     if not prepared["model"]:
         if team:
-            prepared["model"] = _team_models(agent, _load_config())["head"]
+            prepared["model"] = _team_models(agent, _load_config(), available)["head"]
             if pick:
                 prepared["model"] = pick["team_head"]
                 prepared["team_worker"] = pick["team_worker"]
@@ -1583,36 +1738,40 @@ def _prepare(agent, prompt, params, *, delegation_id=None):
             prepared["model"] = pick["single"]
         elif agent == "codex":
             prepared["model"] = _load_config().get("codex_default_model", "")
-    if agent not in DEFAULT_ALLOWED_MODES:
-        return fail("UNKNOWN_AGENT")
+    if agent == "antigravity":
+        prepared["model"] = _agy_model_id(prepared["model"])
     if agent == "claude":
         prepared["session_id"] = str(params.get("resume_session_id") or uuid.uuid4())
     argument_error = _validate_arguments(model=prepared["model"], **{field: params.get(field) for field in
         ("effort", "reasoning_effort", "mode", "permission_mode", "sandbox", "resume_session_id")})
     if argument_error:
         return fail(argument_error["error"], argument_error["detail"])
-    if params.get("allowed_commands") not in (None, ""):
-        try:
-            _validate_allowed_commands(params.get("allowed_commands"))
-        except ValueError:
-            return fail("INVALID_ARGUMENT", "Invalid field: allowed_commands")
     prompt_file = params.get("prompt_file")
     if prompt_file:
         try:
-            text = _read_prompt_file(prompt_file, prepared["cwd"])
-            prepared["prompt"] += ("\n\n" if prepared["prompt"] else "") + text
+            path = Path(prompt_file)
+            if not path.is_absolute() or path.stat().st_size > 200000:
+                raise ValueError("prompt_file must be an absolute file of at most 200000 bytes")
+            text = path.read_bytes()
+            if len(text) > 200000:
+                raise ValueError("prompt_file exceeds 200000 bytes")
+            prepared["prompt"] += ("\n\n" if prepared["prompt"] else "") + text.decode("utf-8", errors="replace")
         except (OSError, ValueError, TypeError) as exc:
             return fail("PROMPT_FILE_INVALID", str(exc))
     prepared["prompt"] = prepared["prompt"].replace("\x00", "")
     if not prepared["prompt"].strip():
         return fail("EMPTY_PROMPT")
+    # Only the caller's own text (prompt, prompt_file, cwd) is scanned, never the bridge's headers.
+    if guard and agent in PRIVATE_BLOCKED_AGENTS:
+        reason = secrets_guard.scan_direct(prepared["prompt"], prepared["cwd"], check_folder=False)
+        if reason:
+            return fail("PRIVATE_DATA", secrets_guard.refusal(reason))
     unknown = sorted(set(params) - TASK_KEYS)
     if unknown:
         prepared["warnings"].append(f"ignored unknown keys: {unknown}")
     p = prepared["params"]
-    defaults = {"timeout_seconds": 300, "temperature": 0.2, "max_tokens": 4096,
-                "max_budget_usd": 0.0, "approve_for_me": False, "think": None,
-                "effort": "", "system": "", "resume_session_id": "",
+    defaults = {"timeout_seconds": 300, "max_budget_usd": 0.0, "approve_for_me": False,
+                "effort": "", "resume_session_id": "",
                 "allowed_commands": "", "mcp_servers": ""}
     for field, default in defaults.items():
         value = params.get(field)
@@ -1621,12 +1780,12 @@ def _prepare(agent, prompt, params, *, delegation_id=None):
         if value is None or value == "":
             value = default
         try:
-            if field in {"timeout_seconds", "max_tokens"}:
+            if field == "timeout_seconds":
                 value = max(1, int(value))
-            elif field in {"temperature", "max_budget_usd"}:
+            elif field == "max_budget_usd":
                 value = float(value)
-            elif field in {"approve_for_me", "think"}:
-                if value is not None and not isinstance(value, bool):
+            elif field == "approve_for_me":
+                if not isinstance(value, bool):
                     if str(value).lower() not in {"true", "false", "0", "1"}:
                         raise ValueError("expected boolean")
                     value = str(value).lower() in {"true", "1"}
@@ -1638,17 +1797,13 @@ def _prepare(agent, prompt, params, *, delegation_id=None):
     depth = _check_depth()
     if depth:
         return fail(depth["error"], depth.get("message", ""))
-    default_mode = {"codex": "read-only", "claude": "read", "antigravity": "plan", "local": "fast"}[agent]
+    default_mode = {"codex": "read-only", "claude": "read", "antigravity": "plan"}[agent]
     mode = params.get("mode") or params.get("permission_mode") or params.get("sandbox") or default_mode
-    if original_agent == "opencode":
-        mode = "workspace"
     mode = str(mode).strip()
     if agent == "claude":
         mode = {"plan": "read", "acceptEdits": "edit", "default": "manual"}.get(mode, mode)
-    if agent == "local":
-        mode = mode.lower()
     valid = {"codex": ALLOWED_CODEX_SANDBOXES, "claude": ALLOWED_CLAUDE_MODES,
-             "antigravity": ALLOWED_AGY_MODES, "local": set(DEFAULT_ALLOWED_MODES["local"])}[agent]
+             "antigravity": ALLOWED_AGY_MODES}[agent]
     prepared["mode"] = mode
     if mode not in valid:
         return fail("INVALID_MODE", allowed=sorted(valid))
@@ -1656,7 +1811,11 @@ def _prepare(agent, prompt, params, *, delegation_id=None):
     if mode not in allowed:
         return fail("MODE_NOT_ALLOWED", allowed=allowed)
     if agent == "antigravity":
-        prepared["selected_model"] = _antigravity_model(prepared["model"])
+        prepared["selected_model"] = _antigravity_model(prepared["model"], available)
+        chosen = prepared["selected_model"]
+        if available and chosen and chosen not in available:
+            return fail("INVALID_MODEL", f"agy does not offer {chosen}; use one of the allowed models",
+                        allowed=available)
     cooldown = _cooldown_refusal(prepared)
     if cooldown:
         return fail("COOLDOWN", cooldown)
@@ -1673,11 +1832,15 @@ def _prepare(agent, prompt, params, *, delegation_id=None):
     if error:
         return fail(error["error"], error.get("detail", ""))
     prepared["cwd"] = cwd
+    if guard and agent in PRIVATE_BLOCKED_AGENTS:  # cwd is already the effective folder
+        reason = secrets_guard.find_env_file(cwd)
+        if reason:
+            return fail("PRIVATE_DATA", secrets_guard.refusal(f"cwd: {reason}"))
     path = Path(cwd)
     home = Path.home().resolve()
     broad = path == home or path == Path(path.anchor)
     sensitive = any(path == home / name or home / name in path.parents
-                    for name in (".claude", ".claude-pro", ".codex", ".gemini"))
+                    for name in (".claude", ".claude-pro", ".claude-worker", ".codex", ".gemini"))
     if write and (broad or sensitive):
         return fail("CWD_NOT_ALLOWED")
     if not write and broad:
@@ -1700,7 +1863,8 @@ def _finalize(prepared, result, started):
                            and isinstance(value, (int, float))}
     if isinstance(result.get("meta"), dict):
         meta_keys = {"num_turns", "status", "finished_reason", "tokens_per_sec", "done_reason",
-                     "thinking_chars", "permission_denials", "effort", "profile", "tool_calls", "subagent_calls"}
+                     "thinking_chars", "permission_denials", "effort", "profile", "tool_calls", "subagent_calls",
+                     "resumed"}
         result["meta"] = {key: value for key, value in result["meta"].items()
                           if key in meta_keys and value is not None}
     if prepared.get("team"):
@@ -1844,13 +2008,17 @@ async def _acquire_writer(prepared, wait):
 
 
 SCAN_SKIPS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache",
-              ".pytest_cache", ".idea", ".vs", "Library", "Temp", "obj", "dist", "build"}
+              ".pytest_cache", ".idea", ".vs", "Library", "Temp", "obj", "dist", "build",
+              ".serena"}  # serena's cache; an overlapping agy run may still hold it, the last run removes it
 
 
 def _snapshot_tree_sync(cwd):
     files = {}
     try:
         data_dir = _data_dir().resolve()
+        # A workspace inside the data folder (a dispatch worktree) holds the worker's files, not bookkeeping.
+        if data_dir in Path(cwd).resolve().parents:
+            data_dir = None
     except Exception:
         data_dir = None
 
@@ -1884,7 +2052,7 @@ def _snapshot_tree_sync(cwd):
                             paths.append(entries[index])
                             index += 1
                     for relative in paths:
-                        if in_data_dir(Path(cwd) / relative):
+                        if in_data_dir(Path(cwd) / relative) or ".serena" in Path(relative).parts:
                             continue
                         try:
                             st = (Path(cwd) / relative).stat()
@@ -1974,7 +2142,11 @@ async def _execute(prepared, *, job=False, wait_for_lock=False):
             result["files_changed"] = changes
             warnings = result.setdefault("warnings", [])
             if not write and changes["count"]:
-                warnings.append("UNEXPECTED_FILE_CHANGES: a read-only run changed files")
+                listed = ", ".join(changes["files"][:5])
+                more = changes["count"] - min(5, len(changes["files"]))
+                warnings.append(f"UNEXPECTED_FILE_CHANGES: a read-only run changed files: {listed}"
+                                f"{f' (+{more} more)' if more > 0 else ''}. Another session or editor may "
+                                "have changed them, check before blaming the worker.")
             if write and not changes["count"] and not changes.get("commits"):
                 warnings.append("NO_FILE_CHANGES: a write-capable run changed nothing on disk")
             if changes.get("commits"):
@@ -1985,7 +2157,10 @@ async def _execute(prepared, *, job=False, wait_for_lock=False):
     finally:
         try:
             if lock:
-                lock.unlink(missing_ok=True)
+                if prepared.get("plan_id") and not prepared.get("worktree"):
+                    prepared["_writer_lock"] = lock
+                else:
+                    lock.unlink(missing_ok=True)
         finally:
             slot.release()
 
@@ -2000,11 +2175,16 @@ def _cleanup_data():
     _CLEANED_DATA = True
     try:
         root = _data_dir()
+        jobstore.cleanup(root, 7)
         for name, days in (("outputs", 14), ("jobs", 7)):
             for path in (root / name).glob("*"):
                 try:
-                    if path.is_file() and time.time() - path.stat().st_mtime > days * 86400:
-                        path.unlink()
+                    if not path.is_file() or time.time() - path.stat().st_mtime <= days * 86400:
+                        continue
+                    # The job store already handles readable records, including live ones.
+                    if name == "jobs" and path.suffix == ".json" and _find_job(path.stem) is not None:
+                        continue
+                    path.unlink()
                 except OSError:
                     pass
     except Exception:
@@ -2037,10 +2217,13 @@ async def _invoke_worker(prepared):
     agent = prepared["agent"]
     common = dict(prompt=prepared["prompt"], cwd=prepared["cwd"], model=prepared["model"],
                   timeout_seconds=p["timeout_seconds"])
+    if "output_paths" in prepared:
+        common["output_paths"] = prepared["output_paths"]
     if agent == "codex":
         return await _run_codex(**common, sandbox=prepared["mode"], reasoning_effort=p["effort"],
                                 approve_for_me=p["approve_for_me"], mcp_servers=p["mcp_servers"], team=prepared["team"],
-                                team_worker=prepared.get("team_worker", ""))
+                                team_worker=prepared.get("team_worker", ""),
+                                **({"block_network": True} if prepared.get("codex_no_network") else {}))
     if agent == "claude":
         return await _run_claude(**common, permission_mode=prepared["mode"], effort=p["effort"],
                                  resume_session_id=p["resume_session_id"], max_budget_usd=p["max_budget_usd"],
@@ -2050,8 +2233,7 @@ async def _invoke_worker(prepared):
         return await _run_antigravity(**common, mode=prepared["mode"], effort=p["effort"],
                                       resume_session_id=p["resume_session_id"], team=prepared["team"],
                                       team_worker=prepared.get("team_worker", ""))
-    return await _run_local(**common, mode=prepared["mode"], system=p["system"],
-                            temperature=p["temperature"], max_tokens=p["max_tokens"], think=p["think"])
+    raise ValueError(f"Unknown worker: {agent}")
 
 
 def _utc_now():
@@ -2089,7 +2271,7 @@ def _finish(prepared, raw, started, job):
     result = _finalize(prepared, raw, started)
     _update_cooldown(prepared, {**result, "_cooldown_text": raw.get("_cooldown_text", "")})
     _log_delegation(prepared, result, job, len(str(raw.get("output") or "")))
-    if not prepared.get("error"):
+    if not prepared.get("error") and (not prepared.get("plan_id") or not result["ok"]):
         _schedule_budget_refresh(prepared.get("agent"))
     return result
 
@@ -2102,6 +2284,7 @@ async def _delegate(agent, prompt, params: dict, *, delegation_id=None, job=Fals
         if isinstance(params, _PreparedCall):
             prepared = params
         else:
+            await _load_agy_models(agent, params)
             prepared = _prepare(agent, prompt, params, delegation_id=prepared["id"])
         result = prepared if "error" in prepared else await _execute(prepared, job=job, wait_for_lock=wait_for_lock)
     except Exception as exc:
@@ -2140,11 +2323,51 @@ def _read_logs():
     return entries
 
 
+def _archive_delegation_logs():
+    root = _data_dir()
+    archive = root / "archive"
+    marker = archive / ".moved-0.5"
+    with _disk_guard("log"):
+        if marker.exists():
+            return
+        archive.mkdir(exist_ok=True)
+        for path in root.glob("delegations*.jsonl"):
+            suffix = path.name.removeprefix("delegations")
+            target = archive / f"delegations-pre-0.5{suffix}"
+            if target.exists():
+                target = archive / f"{target.stem}-{uuid.uuid4().hex}{target.suffix}"
+            _permission_retry(lambda: os.replace(path, target))
+        marker.touch()
+
+
+def _failed_checks_warnings():
+    outcomes = {}
+    for entry in _read_logs():
+        if entry.get("type") == "outcome":
+            fields = outcomes.setdefault(entry.get("id"), {})
+            fields.update({key: entry[key] for key in ("checks_passed", "infra_error") if key in entry})
+    recent = {}
+    jobs = sorted(jobstore.list_jobs(_data_dir()), key=lambda job: job.get("finished_at") or 0, reverse=True)
+    for job in jobs:
+        if not job.get("plan_id") or job.get("status") not in {"done", "failed"}:
+            continue
+        if jobstore.successor_id(job):
+            continue  # a later fix round or continuation carries this job's result
+        outcome = outcomes.get(job["job_id"], {})
+        if outcome.get("infra_error") or job.get("infra_error"):
+            continue
+        passed = outcome.get("checks_passed", (job.get("checks") or {}).get("passed"))
+        if isinstance(passed, bool):
+            recent.setdefault(job["agent"], []).append(passed)
+    return [f"{agent}: {results[:5].count(False)} of the last 5 dispatched jobs failed their checks"
+            for agent, results in sorted(recent.items()) if results[:5].count(False) >= 4]
+
+
 REFUSAL_ERRORS = {
     "EMPTY_PROMPT", "PROMPT_FILE_INVALID", "UNKNOWN_AGENT", "INVALID_TASK", "RECURSION_LIMIT_REACHED",
     "INVALID_CWD", "CWD_REQUIRED", "CWD_NOT_ALLOWED", "CWD_BUSY", "INVALID_MODE", "MODE_NOT_ALLOWED",
-    "WORKER_PROFILE_MISSING", "BINARY_NOT_FOUND", "OPENCODE_NOT_FOUND", "PROMPT_TOO_LONG",
-    "SPAWN_FAILED", "COOLDOWN", "OLLAMA_UNAVAILABLE", "INVALID_ARGUMENT", "LOCK_UNAVAILABLE",
+    "WORKER_PROFILE_MISSING", "BINARY_NOT_FOUND",
+    "SPAWN_FAILED", "COOLDOWN", "INVALID_ARGUMENT", "LOCK_UNAVAILABLE", "INVALID_MODEL",
 }
 
 
@@ -2203,13 +2426,33 @@ def _stats(days):
 
 
 @server.tool(structured_output=False)
-async def record_outcome(delegation_id: str, verdict: str, note: str = "") -> str:
-    """Record whether a delegation was accepted, fixed, or rejected."""
+async def record_outcome(delegation_id: str, verdict: str = "", note: str = "",
+                         checks_passed: str = "", orchestrator_changed_files: int = -1,
+                         infra_error: str = "") -> str:
+    """Record a verdict (accepted, fixed, rejected) or objective outcome fields.
+    checks_passed accepts "true" or "false". Use infra_error for infrastructure failures.
+    """
     allowed = ["accepted", "fixed", "rejected"]
-    if verdict not in allowed:
+    if verdict and verdict not in allowed:
         return _json_dumps({"ok": False, "error": "INVALID_VERDICT", "allowed": allowed})
-    known = any(entry.get("id") == delegation_id and "agent" in entry for entry in _read_logs())
-    _append_log({"t": _utc_now(), "type": "outcome", "id": delegation_id, "verdict": verdict, "note": note[:300]})
+    check = checks_passed.strip().lower()
+    if check not in {"", "true", "false"} or orchestrator_changed_files < -1:
+        return _json_dumps({"ok": False, "error": "INVALID_ARGUMENT", "detail": "Invalid check result or file count"})
+    fields = {}
+    if check:
+        fields["checks_passed"] = check == "true"
+    if orchestrator_changed_files >= 0:
+        fields["orchestrator_changed_files"] = orchestrator_changed_files
+    if infra_error.strip():
+        fields["infra_error"] = infra_error.strip()[:300]
+    if not (verdict or note.strip() or fields):
+        return _json_dumps({"ok": False, "error": "OUTCOME_REQUIRED",
+                            "detail": "give at least one of: verdict (accepted, fixed, rejected), note, "
+                                      "checks_passed, orchestrator_changed_files, infra_error"})
+    known = _find_job(delegation_id) is not None or any(
+        entry.get("id") == delegation_id and "agent" in entry for entry in _read_logs())
+    _append_log({"t": _utc_now(), "type": "outcome", "id": delegation_id, "verdict": verdict,
+                 "note": note[:300], **fields})
     return _json_dumps({"ok": True, "known_id": known})
 
 
@@ -2245,6 +2488,9 @@ def _notes_path():
     return path if path.is_absolute() else PROJECT_DIR / path
 
 
+WORKER_NOTE_SECTIONS = ("codex", "antigravity", "claude", "general")
+
+
 def _read_notes():
     notes, agent, remaining = {}, None, 2000
     try:
@@ -2252,7 +2498,7 @@ def _read_notes():
             if line.startswith("## "):
                 agent = line[3:].strip().lower()
                 continue
-            if agent not in {"local", "codex", "antigravity", "claude", "general"}:
+            if agent not in WORKER_NOTE_SECTIONS:
                 continue
             if re.match(r"^- \d{4}-\d{2}-\d{2} ", line) and len(notes.get(agent, [])) < 5 and remaining > 0:
                 text = line[2:]
@@ -2267,11 +2513,10 @@ def _read_notes():
 
 @server.tool(structured_output=False)
 async def add_worker_note(agent: str, note: str) -> str:
-    """Add a dated note under local, codex, antigravity, claude, or general; newest first."""
+    """Add a dated note under codex, antigravity, claude, or general; newest first."""
     agent = agent.strip().lower()
-    allowed = ["local", "codex", "antigravity", "claude", "general"]
-    if agent not in allowed:
-        return _json_dumps({"ok": False, "error": "UNKNOWN_AGENT", "allowed": allowed})
+    if agent not in WORKER_NOTE_SECTIONS:
+        return _json_dumps({"ok": False, "error": "UNKNOWN_AGENT", "allowed": WORKER_NOTE_SECTIONS})
     path = _notes_path()
     with _disk_guard("notes"):
         try:
@@ -2285,8 +2530,10 @@ async def add_worker_note(agent: str, note: str) -> str:
                 lines.append("")
             lines.append(heading)
             index = len(lines) - 1
+        note = note.strip()
+        dated = re.match(r"\d{4}-\d{2}-\d{2} ", note)
         text = " ".join(note[:400].splitlines())
-        lines.insert(index + 1, f"- {datetime.now().date().isoformat()} {text}")
+        lines.insert(index + 1, f"- {text}" if dated else f"- {datetime.now().date().isoformat()} {text}")
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -2302,36 +2549,45 @@ async def add_worker_note(agent: str, note: str) -> str:
     return _json_dumps({"ok": True, "agent": agent, "count": count})
 
 
-def _ollama_status():
-    try:
-        with urllib.request.urlopen(f"{OLLAMA_API_ROOT}/api/tags", timeout=1.5) as response:
-            payload = json.loads(response.read().decode("utf-8") or "{}")
-            return True, [str(m["name"]) for m in payload.get("models", []) if m.get("name")]
-    except Exception:
-        return False, []
-
-
 @server.tool(structured_output=False)
 async def bridge_status(verbose: bool = False) -> str:
     """Report worker availability, active cooldowns, recent stats, and notes; verbose adds config."""
     cfg = _load_config()
     config_error = _CONFIG_ERROR
-    claude, codex, agy, opencode = _resolve_claude(), _resolve_codex_cmd(), _resolve_agy(), _resolve_opencode()
+    claude, codex, agy = _resolve_claude(), _resolve_codex_cmd(), _resolve_agy()
     profile = "separate" if _claude_profile_dir() else ("orchestrator" if cfg.get("claude_allow_orchestrator_account") else "missing")
-    reachable, models = await asyncio.to_thread(_ollama_status)
     workers = {"claude": {"available": claude is not None, "profile": profile},
-               "codex": {"available": codex is not None}, "antigravity": {"available": agy is not None},
-               "local": {"opencode": opencode is not None, "ollama_reachable": reachable, "models": models}}
+               "codex": {"available": codex is not None}, "antigravity": {"available": agy is not None}}
     if _same_claude_account():
         workers["claude"]["same_account"] = True
     cooldowns = {key: {"until": datetime.fromtimestamp(value["until"]).strftime("%Y-%m-%d %H:%M"),
                        "minutes_left": round((value["until"] - time.time()) / 60, 1),
                        "reason": value.get("reason", "")} for key, value in _load_cooldowns().items()}
+    agy_models = await asyncio.to_thread(_agy_models) if agy else None
     result = {"version": BRIDGE_VERSION, "depth": CURRENT_DEPTH, "max_depth": MAX_DEPTH,
-              "team": {agent: _team_models(agent, cfg) for agent in TEAM_DEFAULTS},
-              "workers": workers, "cooldowns": cooldowns, "notes": _read_notes()}
-    report = _budget_report()
-    summary = {"levels": {name: dep["level"] for name, dep in report["departments"].items()}}
+              "team": {agent: _team_models(agent, cfg, agy_models if agent == "antigravity" else None)
+                       for agent in TEAM_DEFAULTS},
+              "workers": workers, "cooldowns": cooldowns, "notes": _read_notes(),
+              "playbook": "call bridge_playbook", "warnings": _failed_checks_warnings()}
+    try:
+        orphans = worktrees.sweep_worktrees_root(_data_dir() / "worktrees")
+    except OSError:
+        orphans = []
+    if orphans:
+        shown = ", ".join(str(p) for p in orphans[:5])
+        more = f" and {len(orphans) - 5} more" if len(orphans) > 5 else ""
+        result["warnings"] = [*result["warnings"],
+            f"{len(orphans)} orphaned worktree folder(s) whose repository is gone: {shown}{more}. "
+            "Delete those folders by hand."]
+    stale = _stale_departments()
+    report = _budget_report(agy_models=agy_models)
+    summary = {"levels": {name: dep["level"] for name, dep in report["departments"].items()},
+               "meaning": "spend/normal: use freely; save: lean lightly, short tasks and reviews still fine, "
+                          "plan_dispatch prices each task; blocked: routing skips it"}
+    if stale:
+        _schedule_stale_refresh(stale)
+    if _STALE_TASK is not None and not _STALE_TASK.done():
+        summary["note"] = STALE_NOTE
     agy_dep = report["departments"].get("antigravity") or {}
     if agy_dep.get("groups"):
         summary["antigravity"] = {"groups": agy_dep["groups"], "pick": agy_dep["pick"]}
@@ -2347,36 +2603,267 @@ async def bridge_status(verbose: bool = False) -> str:
         workers["claude"]["profile_dir"] = _claude_profile_dir()
         workers["codex"]["cmd"] = codex
         workers["antigravity"]["path"] = agy
-        workers["local"]["path"] = opencode
-        result.update(ollama={"base_url": OLLAMA_API_ROOT},
-                      allowed_modes=cfg.get("allowed_modes", DEFAULT_ALLOWED_MODES),
+        workers["antigravity"]["models"] = agy_models
+        result.update(allowed_modes=cfg.get("allowed_modes", DEFAULT_ALLOWED_MODES),
                       max_parallel=cfg.get("max_parallel", {"claude": 1, "codex": 2, "antigravity": 2}),
                       data_dir=str(_data_dir()))
     return _json_dumps(result)
 
 
 @server.tool(structured_output=False)
+async def bridge_playbook() -> str:
+    """Return the bridge playbook and its version line."""
+    text = (PROJECT_DIR / "playbook.md").read_text(encoding="utf-8")
+    return _json_dumps({"version": text.splitlines()[0], "text": text})
+
+
+def _own_usage(text):
+    path = _data_dir() / "own_usage.json"
+    now = time.time()
+    if text.strip():
+        if budget.own_usage_windows(json.loads(text)) is None:
+            raise ValueError("expected a JSON list")
+        own = budget.parse_own_usage(text)
+        if not own:
+            raise ValueError("no usable entries (need label, percentUsed, resetsAt)")
+        _atomic_json(path, {"text": text, "at": now})
+        return own
+    try:
+        stored = json.loads(_read_state(path))
+        if 0 <= now - float(stored["at"]) <= 600:
+            return budget.parse_own_usage(stored["text"]) or None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+@server.tool(structured_output=False)
 async def bridge_budget(own_usage: str = "", refresh: bool = False) -> str:
     """Read every department's 5-hour and weekly limits; say how hard each may be leaned on.
-    own_usage: the orchestrator's own usage as JSON text (a list of label/percentUsed/resetsAt).
+    own_usage: the orchestrator's own usage as JSON text (a list of label/percentUsed/resetsAt, or the whole get_usage output).
     refresh: ignore the cache. Levels: spend, normal, unknown, save, blocked; 'order' is best first."""
-    own = None
-    if own_usage and own_usage.strip():
-        try:
-            if not isinstance(json.loads(own_usage), list):
-                raise ValueError("expected a JSON list")
-            own = budget.parse_own_usage(own_usage)
-            if not own:
-                raise ValueError("no usable entries (need label, percentUsed, resetsAt)")
-        except ValueError as exc:
-            return _json_dumps({"ok": False, "error": "INVALID_ARGUMENT", "detail": f"own_usage: {exc}"})
+    try:
+        own = _own_usage(own_usage) if own_usage.strip() else None
+    except ValueError as exc:
+        return _json_dumps({"ok": False, "error": "INVALID_ARGUMENT", "detail": f"own_usage: {exc}"})
+    except OSError as exc:
+        return _json_dumps({"ok": False, "error": "STATE_WRITE_FAILED", "detail": str(exc)})
     state_path, history_path = _budget_paths()
     state = await asyncio.to_thread(budget.refresh, _budget_readers(), state_path, history_path,
                                     time.time(), force=bool(refresh))
     state = {name: entry for name, entry in state.items() if name in BUDGET_DEPARTMENTS}
     if not _claude_profile_dir():
         state.pop("claude", None)
-    return json.dumps(_budget_report(state, own), ensure_ascii=False, separators=(",", ":"))
+    agy_models = await asyncio.to_thread(_agy_models, bool(refresh))
+    return _json_dumps(_budget_report(state, own, agy_models))
+
+
+def _dispatch_manifest():
+    manifest = capabilities.load_manifest(PROJECT_DIR / "departments.json")
+    cfg = _load_config()
+    for agent, department in manifest["departments"].items():
+        allowed = cfg.get("allowed_modes", {}).get(agent, DEFAULT_ALLOWED_MODES[agent])
+        department["modes"] = {mode: entry for mode, entry in department["modes"].items() if mode in allowed}
+        department["max_parallel"] = max(1, int(cfg.get("max_parallel", {}).get(agent, department["max_parallel"])))
+    return manifest
+
+
+async def _refresh_dispatch_quota(agent, model=""):
+    def refresh():
+        readers = _budget_readers()
+        state = budget.refresh(readers, *_budget_paths(), time.time(), force=True, only=[agent])
+        snapshot = state.get(agent, {})
+        if agent not in readers or not snapshot.get("ok") or snapshot.get("error"):
+            return None
+        view = dispatch.view_for_model(dispatch.quota_views(_budget_report(state=state)), agent, model)
+        return dispatch._quota_left(view)
+    return await asyncio.wait_for(asyncio.to_thread(refresh), timeout=30)
+
+
+def _dispatch_deps(own=None):
+    root = _data_dir()
+    manifest = _dispatch_manifest()
+    models = _AGY_MODELS["ids"]
+    report = _budget_report(own=own, agy_models=models)
+    cfg = _load_config()
+    cooldowns = _load_cooldowns()
+    configured = set(cfg.get("antigravity_models", []))
+    cooling = set(cooldowns) & {"codex", "claude"}
+    if configured and all(f"antigravity:{model}" in cooldowns for model in configured):
+        cooling.add("antigravity")
+    pick = (_antigravity_pick(report) or {}).get("single", "")
+    if not pick or f"antigravity:{pick}" in cooldowns:
+        pick = _antigravity_model("", models)
+    for agent, default in (("codex", cfg.get("codex_default_model", "")), ("antigravity", pick)):
+        lane_models = manifest["departments"][agent]["models"]
+        lane_models.update({size: model or default for size, model in lane_models.items()})
+
+    table = manifest["costs"]
+    state_path = root / "costs.json"
+
+    def observe(*args):
+        with _disk_guard("costs"):
+            costs = CostModel.load(table, state_path)
+            costs.observe(*args)
+            costs.save(state_path)
+
+    return dispatch.Deps(
+        data_dir=root, manifest=manifest,
+        verified=capabilities.load_verified(root / "capabilities_verified.json"),
+        costs=CostModel.load(table, state_path), budget_report=lambda _: report, own_usage=lambda _: own,
+        running=lambda: jobstore.running_counts(root), cooldowns=lambda: frozenset(cooling),
+        start_job=_start_dispatch_job, refresh_quota=_refresh_dispatch_quota,
+        fix_round=_dispatch_fix_round, now=time.time, observe_cost=observe,
+        auto_continue=cfg.get("auto_continue", "auto"), cancel_job=_cancel_dispatch_job,
+    )
+
+
+@server.tool(structured_output=False)
+async def plan_dispatch(tasks: list[dict], urgent: bool = False, orchestrator: str = "claude-code",
+                        own_usage: str = "") -> str:
+    """Validate task briefs and plan lanes, costs and worktrees. Plans expire after 3 hours.
+    own_usage is the orchestrator's current usage as JSON text, as in bridge_budget.
+    """
+    try:
+        own = _own_usage(own_usage)
+    except ValueError as exc:
+        return _json_dumps({"ok": False, "error": "INVALID_ARGUMENT", "detail": f"own_usage: {exc}"})
+    except OSError as exc:
+        return _json_dumps({"ok": False, "error": "STATE_WRITE_FAILED", "detail": str(exc)})
+    try:
+        await _refresh_stale_budget()
+        result = await dispatch.plan_dispatch(tasks, _dispatch_deps(own), orchestrator=orchestrator, urgent=urgent)
+        if result["ok"]:
+            result["warnings"].extend(_failed_checks_warnings())
+    except OSError as exc:
+        return _json_dumps({"ok": False, "error": "DISPATCH_STATE_ERROR", "detail": str(exc)})
+    return _json_dumps(result)
+
+
+@server.tool(structured_output=False)
+async def run_dispatch(plan_id: str, overrides: str = "", own_usage: str = "") -> str:
+    """Re-route a saved plan and start its bridge jobs. Returns self briefs and a wait command.
+    overrides is JSON text mapping task IDs to "skip" or {"pin": "department"}.
+    """
+    if depth := _check_depth():
+        return _json_dumps({"ok": False, **depth})
+    try:
+        pins = json.loads(overrides) if overrides.strip() else {}
+        if not isinstance(pins, dict):
+            raise ValueError("expected a JSON object keyed by task ID")
+    except ValueError as exc:
+        return _json_dumps({"ok": False, "error": "INVALID_OVERRIDES", "detail": str(exc)})
+    try:
+        own = _own_usage(own_usage)
+    except ValueError as exc:
+        return _json_dumps({"ok": False, "error": "INVALID_ARGUMENT", "detail": f"own_usage: {exc}"})
+    except OSError as exc:
+        return _json_dumps({"ok": False, "error": "STATE_WRITE_FAILED", "detail": str(exc)})
+    try:
+        await _refresh_stale_budget()
+        return _json_dumps(await dispatch.run_dispatch(plan_id, _dispatch_deps(own), overrides=pins))
+    except OSError as exc:
+        return _json_dumps({"ok": False, "error": "DISPATCH_STATE_ERROR", "detail": str(exc)})
+
+
+@server.tool(structured_output=False)
+async def continue_job(job_id: str, to: str = "auto", note: str = "", from_review: str = "") -> str:
+    """Continue a finished dispatch job in its original workspace.
+    Pass a department name to pin it, or use auto to route by capability and quota; auto stays with the job's own department when it can.
+    A pin carries over to automatic continuations of that job: they never switch department.
+    from_review: job id of a finished jury summary or of any juror; either way the writer gets every member's report, and the summary if there is one.
+    """
+    if depth := _check_depth():
+        return _json_dumps({"ok": False, **depth})
+    try:
+        result = await dispatch.continue_job(job_id, _dispatch_deps(_own_usage("")), to=to, note=note,
+                                              from_review=from_review)
+    except OSError as exc:
+        result = {"ok": False, "error": "DISPATCH_STATE_ERROR", "detail": str(exc)}
+    return _json_dumps(result)
+
+
+async def _probe_capability(agent, mode, cap):
+    with tempfile.TemporaryDirectory(prefix="agent-bridge-probe-") as temp:
+        cwd = Path(temp)
+        token = uuid.uuid4().hex
+        artifact = cwd / "probe.txt"
+        if cap == "read":
+            (cwd / "token.txt").write_text(token, encoding="utf-8")
+        prompts = {
+            "read": "Read token.txt in the working directory. Report the token from the file.",
+            "edit": f"Create probe.txt in the working directory with just this token: {token}",
+            "shell": 'Run python -c "print(40+2)" using your shell tool. Report the observed output.',
+            "tests": (f"Write probe_test.py with one unittest that prints {token} and passes. "
+                      "Run python -m unittest probe_test and report the full test output."),
+            "web": "Open https://example.com with your web tool and report its HTML <title> text.",
+        }
+        result = await asyncio.wait_for(_delegate(agent, prompts[cap], {
+            "mode": mode, "cwd": str(cwd), "timeout_seconds": 180,
+        }), timeout=180)
+        if not result["ok"]:
+            return False, result.get("error") or "PROBE_FAILED"
+        output = result.get("output", "")
+        if cap == "edit":
+            passed = artifact.is_file() and artifact.read_text(encoding="utf-8").strip() == token
+        elif cap == "read":
+            passed = token in output
+        elif cap == "shell":
+            passed = bool(re.search(r"(?<!\w)42(?!\w)", output))
+        elif cap == "tests":
+            test = cwd / "probe_test.py"
+            passed = (test.is_file() and token in test.read_text(encoding="utf-8") and token in output
+                      and "Ran 1 test" in output and bool(re.search(r"(?m)^OK\s*$", output)))
+        else:
+            passed = "Example Domain" in output
+        return passed, None if passed else "PROBE_EVIDENCE_MISSING"
+
+
+@server.tool(structured_output=False)
+async def bridge_probe(department: str = "", caps: str = "") -> str:
+    """Probe worker capabilities by mode in temporary folders, with a 180-second limit per run.
+    Omit department for all. caps is a comma-separated list of read, edit, shell, tests, web.
+    """
+    if depth := _check_depth():
+        return _json_dumps({"ok": False, **depth})
+    departments = _dispatch_manifest()["departments"]
+    department = department.strip().lower()
+    if department and department not in departments:
+        return _json_dumps({"ok": False, "error": "UNKNOWN_DEPARTMENT"})
+    supported = capabilities.CAPS - capabilities.POLICY_CAPS
+    requested = set(re.split(r"[,\s]+", caps.strip().lower())) if caps.strip() else supported
+    if requested - supported:
+        return _json_dumps({"ok": False, "error": "INVALID_CAPS", "caps": sorted(requested - supported)})
+    path = _data_dir() / "capabilities_verified.json"
+
+    async def probe_department(agent, modes):
+        results = []
+        for mode, info in modes.items():
+            for cap in sorted(requested.intersection(info["caps"])):
+                try:
+                    ok, error = await _probe_capability(agent, mode, cap)
+                except TimeoutError:
+                    ok, error = False, "TIMEOUT"
+                except Exception as exc:
+                    ok, error = False, f"{type(exc).__name__}: {exc}"
+                at = _utc_now()
+                # An unavailable worker says nothing about the capability: keep the earlier verdict.
+                infra = not ok and (error in REFUSAL_ERRORS or ": " in str(error)
+                                    or error in ("TIMEOUT", "QUOTA_EXHAUSTED", "EMPTY_OUTPUT"))
+                if not infra:
+                    try:
+                        with _disk_guard("capabilities"):
+                            capabilities.save_verified(path, agent, mode, cap, ok, at)
+                    except OSError as exc:
+                        ok, error = False, f"STATE_WRITE_FAILED: {exc}"
+                results.append({"department": agent, "mode": mode, "cap": cap,
+                                "ok": ok, "error": error, "at": at, "saved": not infra})
+        return results
+
+    groups = await asyncio.gather(*(probe_department(agent, info["modes"])
+                                    for agent, info in departments.items() if not department or agent == department))
+    results = [row for group in groups for row in group]
+    return _json_dumps({"ok": bool(results) and all(row["ok"] for row in results), "results": results})
 
 
 @server.tool(structured_output=False)
@@ -2451,29 +2938,6 @@ async def delegate_antigravity(
 
 
 @server.tool(structured_output=False)
-async def delegate_local_agent(
-    prompt: str,
-    cwd: str = "",
-    model: str = "",
-    mode: str = "fast",
-    system: str = "",
-    temperature: float = 0.2,
-    max_tokens: int = 4096,
-    think: bool | None = None,
-    timeout_seconds: int = 300,
-    prompt_file: str = "",
-) -> str:
-    """Run a local task: fast is text-only, workspace has read-only file tools,
-    workspace-write can edit files and run shell commands in an explicit cwd.
-    prompt_file appends UTF-8 text; workspace prompts must fit 24000 characters.
-    """
-    res = await _delegate("local", prompt, dict(
-        cwd=cwd, model=model, mode=mode, system=system, temperature=temperature,
-        max_tokens=max_tokens, think=think, timeout_seconds=timeout_seconds, prompt_file=prompt_file))
-    return _json_dumps(res)
-
-
-@server.tool(structured_output=False)
 async def run_parallel_agents(
     tasks: list[dict[str, Any]],
     max_concurrency: int = 4,
@@ -2481,7 +2945,7 @@ async def run_parallel_agents(
 ) -> str:
     """Run heterogeneous tasks concurrently; each task needs agent and prompt.
     Modes: codex read-only/workspace-write; claude read/edit/auto/manual/dontAsk;
-    antigravity plan/accept-edits; local fast/workspace/workspace-write.
+    antigravity plan/accept-edits.
     Codex and Antigravity tasks accept team=true for built-in sub-agents.
     """
     if not tasks:
@@ -2514,30 +2978,92 @@ async def run_parallel_agents(
     )
 
 
-def _job_path(job_id):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", job_id):
-        return None
-    return _data_dir() / "jobs" / f"{job_id}.json"
-
-
-def _save_job(job):
+def _save_job(job, brief=""):
     try:
-        _atomic_json(_job_path(job["job_id"]), job)
-    except Exception as exc:
+        return jobstore.create_job(_data_dir(), job, brief)
+    except OSError as exc:
         _report_state_write(exc, "job")
+        return None
 
 
-def _finish_job(job_id, result, status=None):
+def _compact_job_result(result):
+    return {"ok": result["ok"], "error": result.get("error"),
+            "output_chars": len(result.get("output", ""))}
+
+
+def _finish_job(job_id, result, status=None, fields=None):
     job = _JOBS[job_id]
     if job["status"] != "running":
         return
-    job.update(status=status or ("done" if result["ok"] else "failed"),
-               finished_at=time.time(), result=result)
-    _save_job(job)
+    changes = {**(fields or {}), "status": status or ("done" if result["ok"] else "failed"),
+               "finished_at": time.time(),
+               "result_summary": {**_compact_job_result(result),
+                                  "files_changed": (result.get("files_changed") or {}).get("count", 0)}}
+    job.update(changes, result=result)
+    try:
+        data_dir = _data_dir()
+        jobstore.write_result(data_dir, job_id, result)
+        jobstore.update_job(data_dir, job_id, changes)
+    except OSError as exc:
+        _report_state_write(exc, "job")
 
 
 def _cancelled_job_result(prepared, started):
     return _finish(prepared, {"ok": False, "error": "CANCELLED"}, started, True)
+
+
+_JOB_SPEC_KEYS = ("agent", "mode", "model", "effort", "team", "cwd", "prompt", "timeout_seconds",
+                  "plan_id", "task_id", "member", "branch", "worktree", "base", "dirty",
+                  "done", "owned_paths", "quota_before", "fix_round", "resume_session_id",
+                  "needs", "size", "orchestrator", "urgent", "original_brief_job_id", "review_fixes", "pinned_department")
+
+
+async def _start_dispatch_job(spec):
+    started = time.monotonic()
+    agent, prompt = spec["agent"], spec["prompt"]
+    params = {key: value for key, value in spec.items() if key in TASK_KEYS}
+    await _load_agy_models(agent, params)
+    # The plan already added private_data where needed; continue_job checks its own note.
+    prepared = _prepare(agent, prompt, params, guard=False)
+    if "error" in prepared:
+        result = _finish(prepared, prepared, started, True)
+    else:
+        prepared.update(plan_id=spec["plan_id"], worktree=spec["worktree"])
+        if agent == "codex" and prepared["mode"] == "workspace-write" and "web" not in (spec.get("needs") or ()):
+            prepared["codex_no_network"] = True
+        chosen = prepared.get("selected_model") or ""
+        if chosen and chosen != spec.get("model") and spec.get("quota_before") is not None:
+            # The model is picked here, not at routing: read the quota group that model draws on.
+            left, error = await asyncio.to_thread(_group_quota_left, agent, chosen)
+            spec = {**spec, "quota_before": left or spec["quota_before"]}
+            if error:
+                spec["quota_before_note"] = f"QUOTA_BEFORE_UNREAD: {error}; kept the routing-time reading"
+        result = _start_job(prepared, started, spec)
+    if not result.get("job_id"):
+        raise RuntimeError(f"{result['error']}: {result.get('detail', '')}".rstrip(": "))
+    return result["job_id"]
+
+
+def _group_quota_left(agent, model):
+    """quota_before for a job on this model, and an error: its quota group's buckets when the department has groups."""
+    try:
+        key = _dispatch_manifest()["departments"].get(agent, {}).get("quota_key", agent)
+        views = dispatch.quota_views(_budget_report())
+        return dispatch._quota_left(dispatch.view_for_model(views, key, model)), ""
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+async def _dispatch_fix_round(record, tail):
+    spec = {key: record[key] for key in _JOB_SPEC_KEYS if key in record}
+    spec["prompt"] += f'\n\n## Previous attempt failed\n`{record["done"]}` output:\n{tail}'
+    spec["fix_round"] = 1
+    spec.pop("resume_session_id", None)
+    if record["agent"] in {"claude", "antigravity"}:
+        spec["resume_session_id"] = record["result"].get("session_id", "")
+    view = dispatch.view_for_model(dispatch.quota_views(_budget_report()), record["agent"], record.get("model", ""))
+    spec["quota_before"] = dispatch._quota_left(view)
+    return await _start_dispatch_job(spec)
 
 
 @server.tool(structured_output=False)
@@ -2548,7 +3074,7 @@ async def start_agent_job(
 ) -> str:
     """Start a validated background task; poll check_agent_job or cancel_agent_job.
     Modes: codex read-only/workspace-write; claude read/edit/auto/manual/dontAsk;
-    antigravity plan/accept-edits; local fast/workspace/workspace-write.
+    antigravity plan/accept-edits.
     """
     params = dict(cwd=cwd, model=model, mode=mode, effort=effort, timeout_seconds=timeout_seconds,
                   resume_session_id=resume_session_id, prompt_file=prompt_file, team=team)
@@ -2557,28 +3083,66 @@ async def start_agent_job(
     started = time.monotonic()
     job_id = uuid.uuid4().hex[:10]
     try:
+        await _load_agy_models(agent, params)
         prepared = _prepare(agent, prompt, params, delegation_id=job_id)
     except Exception as exc:
         prepared = {"id": job_id, "agent": agent, "model": model, "mode": mode, "prompt": prompt,
                     "ok": False, "error": "INTERNAL_ERROR", "detail": f"{type(exc).__name__}: {exc}"}
     if "error" in prepared:
         return _json_dumps(_finish(prepared, prepared, started, True))
-    _JOBS[job_id] = {"job_id": job_id, "agent": prepared["agent"], "status": "running",
-                     "started_at": time.time(), "finished_at": None, "server_pid": os.getpid(),
-                     "prompt_chars": len(prepared["prompt"])}
-    _save_job(_JOBS[job_id])
+    return _json_dumps(_start_job(prepared, started))
+
+
+def _start_job(prepared, started, spec=None):
+    job_id = prepared["id"]
+    agent = prepared["agent"]
+    prompt = prepared["prompt"]
+    brief = prompt
+    if spec is None and agent != "claude":
+        brief = _worker_prompt(agent, prompt, prepared["team"], prepared.get("team_worker", ""), prepared["mode"])
+    job = {**(spec or {}), "job_id": job_id, "agent": agent, "status": "running",
+           "started_at": time.time(), "finished_at": None, "prompt_chars": len(prompt),
+           "mode": prepared["mode"], "model": prepared.get("selected_model", prepared["model"]) or "default",
+           "cwd": prepared["cwd"], **jobstore.owner_fields()}
+    if _save_job(job, brief) is None:
+        return _finish(prepared, {"ok": False, "error": "STATE_WRITE_FAILED",
+                                  "detail": "Could not create the background job record."}, started, True)
+    _JOBS[job_id] = job
+    prepared["output_paths"] = jobstore.output_paths(_data_dir(), job_id)
+
     async def runner():
+        status = None
+        fields = None
         try:
-            result = await _delegate(prepared["agent"], prepared["prompt"], prepared,
-                                     delegation_id=job_id, job=True, wait_for_lock=True)
-            _finish_job(job_id, result)
-        except asyncio.CancelledError:
-            result = _cancelled_job_result(prepared, started)
-            _finish_job(job_id, result, "cancelled")
-        except Exception as exc:
-            result = _finish(prepared, {"ok": False, "error": "INTERNAL_ERROR",
-                                       "detail": f"{type(exc).__name__}: {exc}"}, started, True)
-            _finish_job(job_id, result, "failed")
+            try:
+                result = await _delegate(prepared["agent"], prepared["prompt"], prepared,
+                                         delegation_id=job_id, job=True, wait_for_lock=True)
+            except asyncio.CancelledError:
+                result = _cancelled_job_result(prepared, started)
+                status = "cancelled"
+            except Exception as exc:
+                result = _finish(prepared, {"ok": False, "error": "INTERNAL_ERROR",
+                                           "detail": f"{type(exc).__name__}: {exc}"}, started, True)
+            deps = None
+            if job.get("plan_id"):
+                job["_finalizing"] = True
+                try:
+                    deps = _dispatch_deps(_own_usage(""))
+                    fields = await dispatch.after_job({**job, "result": result, "finished_at": time.time()}, deps)
+                except Exception as exc:
+                    result = {**result, "ok": False, "error": "DISPATCH_FINALIZE_FAILED",
+                              "detail": f"{type(exc).__name__}: {exc}"}
+            _finish_job(job_id, result, status, fields)
+            if deps is not None:
+                await _settle_jury_after(job, deps)
+        finally:
+            job.pop("_finalizing", None)
+            lock = prepared.pop("_writer_lock", None)
+            if lock:
+                try:
+                    lock.unlink(missing_ok=True)
+                except OSError as exc:
+                    _report_state_write(exc, "writer lock")
         return result
     def done(task):
         if task.cancelled() and _JOBS[job_id]["status"] == "running":
@@ -2586,28 +3150,109 @@ async def start_agent_job(
     task = asyncio.create_task(runner())
     task.add_done_callback(done)
     _JOB_TASKS[job_id] = task
-    return _json_dumps({"job_id": job_id, "status": "running"})
+    return {"job_id": job_id, "status": "running"}
+
+
+async def _settle_jury_after(job, deps):
+    """Jurors finishing together each saw the other running while they finalized; settle once terminal."""
+    try:
+        if dispatch.jury_unsettled(_data_dir(), job):
+            await dispatch.settle_jury(job, deps)
+    except Exception as exc:
+        print(f"agent-bridge: jury settle failed for {job.get('job_id')}: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def _cancel_dispatch_job(job_id):
+    """Cancel a running job of this bridge process (a jury summary made stale by a newer member report)."""
+    job, task = _JOBS.get(job_id), _JOB_TASKS.get(job_id)
+    if job and task and not task.done() and job.get("status") == "running" and not job.get("_finalizing"):
+        task.cancel()
 
 
 def _find_job(job_id):
     if job_id in _JOBS:
         return _JOBS[job_id]
+    data_dir = _data_dir()
     try:
-        path = _job_path(job_id)
-        return json.loads(_read_state(path)) if path else None
-    except (OSError, ValueError):
+        record = jobstore.read_job(data_dir, job_id)
+        if record is not None:
+            return record
+        folder = jobstore.job_dir(data_dir, job_id)
+    except ValueError:
         return None
+    # Preserve the read retry when a concurrent replacement temporarily locks a record.
+    for path in (folder / "job.json", folder.with_suffix(".json")):
+        try:
+            record = json.loads(_read_state(path))
+            if isinstance(record, dict):
+                return record
+        except (OSError, ValueError):
+            continue
+    return None
 
 
-def _job_summary(job, full=True):
-    summary = {"job_id": job["job_id"], "agent": job.get("agent"), "status": job["status"],
+def _job_summary(job):
+    summary = {"job_id": job["job_id"], "agent": job.get("agent"), "status": jobstore.effective_status(job),
                "elapsed_seconds": round(max(0, (job.get("finished_at") or time.time()) - job["started_at"]), 3)}
-    if job["status"] == "running" and job.get("server_pid") != os.getpid():
-        summary.update(status="lost", detail="the bridge restarted while this job was running; check the working directory for its changes")
-    if job.get("result"):
-        result = job["result"]
-        summary["result"] = result if full else {"ok": result["ok"], "error": result.get("error"),
-                                               "output_chars": len(result.get("output", ""))}
+    if summary["status"] == "lost":
+        summary["detail"] = "the bridge that started this job is no longer running; check the working directory for changes"
+    return summary
+
+
+def _jury_member_outputs(job):
+    """Absolute paths of the jury members' full outputs, for a jury summary job or a juror."""
+    group = job.get("jury_summary_for")
+    if not group and job.get("plan_id") and job.get("task_id"):
+        group = jury.group_id(job["plan_id"], job["task_id"])
+    if not group:
+        return []
+    try:
+        inputs = jobstore.job_dir(_data_dir(), group) / "inputs"
+        return sorted(str(path.resolve()) for path in jury.member_output_paths(inputs))
+    except (OSError, ValueError):
+        return []
+
+
+def _job_with_result(job, full=True):
+    summary = _job_summary(job)
+    chain_view = {}
+    if summary["status"] in jobstore.TERMINAL:
+        if job.get("plan_id"):
+            keys = ("plan_id", "task_id", "member", "branch", "worktree", "base", "dirty",
+                    "checks", "diff_stat", "outside_owned", "fix_job_id", "fix_round", "warnings", "finished_at")
+            summary.update({key: job[key] for key in keys if key in job})
+            tail = jobstore.chain_tail(_data_dir(), job)  # fix rounds and continuations that follow
+            if tail is not None:
+                tail_status = jobstore.effective_status(tail)
+                if tail_status == "done":
+                    # The latest job's checks and review state stand for the whole chain.
+                    summary["checks"] = tail.get("checks")
+                    chain_view = {"job_id": tail["job_id"], "review_fixes": tail.get("review_fixes")}
+                else:
+                    summary["successor"] = {"job_id": tail["job_id"], "status": tail_status}
+            # A sibling or a continuation request from another bridge can add these later.
+            persisted = jobstore.read_job(_data_dir(), job["job_id"]) or {}
+            for key in ("jury_summary", "jury_summary_job_id", "jury_summary_error", "jury_degraded",
+                        "jury_replaced_by", "jury_replacement_for",
+                        "continued_from", "continued_by", "continue_suggested"):
+                value = persisted.get(key, job.get(key)) if key in persisted or key in job else None
+                # A restarted jury clears a member's fields that named an older summary.
+                if value is not None:
+                    summary[key] = value
+        if members := _jury_member_outputs(job):
+            summary["jury_member_outputs"] = members
+        if not full and (compact := job.get("result_summary")):
+            summary["result"] = {key: compact[key] for key in ("ok", "error", "output_chars")}
+        elif result := job.get("result") or jobstore.read_result(_data_dir(), job["job_id"]):
+            summary["result"] = result if full else _compact_job_result(result)
+        if (successor := summary.get("successor")) is not None:
+            verb = "is still running: wait for it" if successor["status"] == "running" else (
+                f'ended {successor["status"]}: continue_job("{successor["job_id"]}", note=...) '
+                "or fix a few lines yourself")
+            summary["next"] = f'continuation {successor["job_id"]} {verb}'
+        elif next_step := jobstore.next_step({**job, **summary, **chain_view}):
+            summary["next"] = next_step
     return summary
 
 
@@ -2621,7 +3266,7 @@ async def check_agent_job(job_id: str, wait_seconds: int = 0, full: bool = True)
     if job["status"] == "running" and wait_seconds > 0 and task and not task.done():
         await asyncio.wait({task}, timeout=min(wait_seconds, 240))
         job = _find_job(job_id)
-    return _json_dumps(_job_summary(job, full))
+    return _json_dumps(_job_with_result(job, full))
 
 
 @server.tool(structured_output=False)
@@ -2632,19 +3277,46 @@ async def cancel_agent_job(job_id: str) -> str:
         return _json_dumps({"error": "UNKNOWN_JOB_ID", "job_id": job_id})
     task = _JOB_TASKS.get(job_id)
     if job["status"] == "running" and task and not task.done():
+        if job.get("_finalizing"):
+            return _json_dumps({**_job_with_result(job), "note": "finalizing: checks are running; cancel ignored"})
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    return _json_dumps(_job_summary(_find_job(job_id)))
+    return _json_dumps(_job_with_result(_find_job(job_id)))
 
 
 @server.tool(structured_output=False)
-async def list_agent_jobs() -> str:
-    """List this bridge process's background jobs with status and elapsed seconds."""
-    jobs = [{k: v for k, v in _job_summary(job, False).items() if k != "result"} for job in _JOBS.values()]
+async def list_agent_jobs(all_processes: bool = False) -> str:
+    """List background jobs with status and elapsed seconds; optionally include other bridge processes."""
+    records = jobstore.list_jobs(_data_dir()) if all_processes else _JOBS.values()
+    jobs = [_job_summary(job) for job in records]
     return _json_dumps({"count": len(jobs), "jobs": jobs})
 
 
+@server.tool(structured_output=False)
+async def peek_agent_job(job_id: str, lines: int = 40) -> str:
+    """Read the latest worker messages, tool calls and errors for a background job."""
+    lines = max(0, min(int(lines), 200))
+    job = _find_job(job_id)
+    if job is None:
+        return _json_dumps({"error": "UNKNOWN_JOB_ID", "job_id": job_id})
+    agent = job["agent"]
+    status = jobstore.effective_status(job)
+    events_path, _ = jobstore.output_paths(_data_dir(), job_id)
+    preview = peek(agent, events_path, lines=lines)
+    # Only the old json format holds back all output; stream-json simply has no events yet.
+    if (agent == "claude" and status == "running" and preview["format"] == "empty"
+            and _load_config().get("claude_output_format", "stream-json") == "json"):
+        preview = {"format": "claude-json", "events": ["output arrives when the job ends"] if lines > 0 else []}
+    return _json_dumps({"job_id": job_id, "agent": agent, "status": status,
+                        "format": preview["format"], "events": preview["events"]})
+
+
 def main() -> None:
+    if BRIDGE_VERSION == "0.5.0":
+        try:
+            _archive_delegation_logs()
+        except Exception as exc:  # never block startup; the missing marker retries next time
+            _report_state_write(exc, "log")
     _append_log({"t": _utc_now(), "type": "server_start", "version": BRIDGE_VERSION,
                  "pid": os.getpid(), "ppid": os.getppid(), "depth": CURRENT_DEPTH, "max_depth": MAX_DEPTH})
     server.run()
